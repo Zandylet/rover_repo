@@ -1,0 +1,895 @@
+//@version=5
+indicator("TERMINAL SMC HUD // Gray-Chart Edition", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ==========================================
+// 1. INPUTS
+// ==========================================
+grp_struct   = "Structure & Trade Levels"
+pivotLen     = input.int(5, "Confirmed Swing Pivot Length", minval=2, maxval=25, group=grp_struct)
+atrLen       = input.int(14, "ATR Length", minval=1, group=grp_struct)
+slBufferAtr  = input.float(0.35, "SL Buffer (x ATR)", minval=0.0, step=0.05, group=grp_struct)
+tp1Mult      = input.float(1.5, "TP1 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
+tp2Mult      = input.float(2.5, "TP2 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
+tp3Mult      = input.float(4.0, "TP3 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
+
+grp_mgmt     = "Break-Even, Trailing, Swings & History"
+beTriggerR   = input.float(1.0, "Move SL to BE at (R-Multiple)", minval=0.2, step=0.1, group=grp_mgmt)
+trailMode    = input.string("Structure + ATR", "Trailing Stop Mode", options=["Structure + ATR", "Swing Pivot", "ATR Only"], group=grp_mgmt)
+trailAtrMult = input.float(1.5, "ATR Trail Multiplier", minval=0.5, step=0.1, group=grp_mgmt)
+alignM5toH4  = input.bool(true, "Align M5 with H4", group=grp_mgmt)
+showSignalLevels = input.bool(true, "Show Signal Entry, SL & TPs", group=grp_mgmt)
+showDistLevels   = input.bool(true, "Show Dist Entry, SL & TPs", group=grp_mgmt)
+showDistPlot = input.bool(true, "Show Dist TF Levels & Retest on Chart", group=grp_mgmt)
+showRange    = input.bool(false, "Show Swing Range", group=grp_mgmt)
+showWkSwing  = input.bool(false, "Show Weekly Swing", group=grp_mgmt)
+showHist     = input.bool(false, "Show Historic Signals", group=grp_mgmt)
+
+grp_htf      = "HTF PO3 Candle Projection"
+showHtfPo3   = input.bool(true, "Show HTF PO3 Candles", group=grp_htf)
+htfTfInput   = input.timeframe("60", "HTF Timeframe", group=grp_htf)
+htfCountIn   = input.int(1, "Candles to Show", minval=1, maxval=10, group=grp_htf)
+htfOffsetIn  = input.int(15, "Right Offset (Bars)", minval=5, group=grp_htf)
+htfBullCol   = input.color(#089981, "HTF Bullish Color", inline="htfCols", group=grp_htf)
+htfBearCol   = input.color(#f23645, "HTF Bearish Color", inline="htfCols", group=grp_htf)
+htfLiveTrans = input.int(0, "Live Body Transparency", minval=0, maxval=100, group=grp_htf)
+htfLabelsIn  = input.bool(true, "Show HTF OHLC Labels", group=grp_htf)
+htfDeltaIn   = input.bool(true, "Show HTF Running Delta", group=grp_htf)
+
+grp_dash     = "Terminal HUD Dashboard"
+showDash     = input.bool(true, "Show HUD Dashboard", group=grp_dash)
+dashPos      = input.string("Top Right", "Dashboard Position", options=["Top Right", "Bottom Right", "Top Left", "Bottom Left"], group=grp_dash)
+dashSize     = input.string("Small", "Dashboard Text Size", options=["Tiny", "Small", "Normal"], group=grp_dash)
+
+// Gray-Swatch Terminal Palette + Black Text
+c_term_bg   = #b3b3b3
+c_term_hdr  = #9e9e9e
+c_term_bd   = #4b5563
+c_term_txt  = #000000
+c_term_mut  = #111827
+c_entry     = #1d4ed8
+c_sl        = #b91c1c
+c_tp1       = #0f766e
+c_tp2       = #15803d
+c_tp3       = #4338ca
+c_move_sl   = #b45309
+c_wk_swing  = #0369a1
+c_rng_line  = #374151
+c_htf_neut  = #787b86
+
+// ==========================================
+// 2. NON-REPAINTING STRUCTURE & SIGNAL LOGIC
+// ==========================================
+bool isClosed = barstate.isconfirmed
+float atr     = ta.atr(atrLen)
+
+float ph = ta.pivothigh(high, pivotLen, pivotLen)
+float pl = ta.pivotlow(low, pivotLen, pivotLen)
+
+var float lastPH = na
+var float lastPL = na
+
+if isClosed and not na(ph)
+    lastPH := ph
+if isClosed and not na(pl)
+    lastPL := pl
+
+var int    trendDir   = 0
+var string lastEvent  = "INIT"
+var string signalSide = "BUY"
+var string reasonTxt  = "Bullish Structure"
+
+bool bullBOS   = isClosed and not na(lastPH) and ta.crossover(close, lastPH)
+bool bearBOS   = isClosed and not na(lastPL) and ta.crossunder(close, lastPL)
+bool bullCHoCH = bullBOS and trendDir == -1
+bool bearCHoCH = bearBOS and trendDir == 1
+
+bool newBuySignal  = false
+bool newSellSignal = false
+
+if bullCHoCH
+    trendDir      := 1
+    lastEvent     := "CHoCH ▲"
+    signalSide    := "BUY"
+    reasonTxt     := "Bullish CHoCH + Shift"
+    newBuySignal  := true
+else if bullBOS
+    trendDir      := 1
+    lastEvent     := "BOS ▲"
+    signalSide    := "BUY"
+    reasonTxt     := "Bullish BOS + Trend"
+    newBuySignal  := true
+else if bearCHoCH
+    trendDir     := -1
+    lastEvent    := "CHoCH ▼"
+    signalSide   := "SELL"
+    reasonTxt    := "Bearish CHoCH + Shift"
+    newSellSignal := true
+else if bearBOS
+    trendDir     := -1
+    lastEvent    := "BOS ▼"
+    signalSide   := "SELL"
+    reasonTxt    := "Bearish BOS + Trend"
+    newSellSignal := true
+
+if trendDir == 0 and isClosed
+    float ema50 = ta.ema(close, 50)
+    if close >= ema50
+        trendDir   := 1
+        signalSide := "BUY"
+        reasonTxt  := "Above 50 EMA Bias"
+    else
+        trendDir   := -1
+        signalSide := "SELL"
+        reasonTxt  := "Below 50 EMA Bias"
+
+int activeDir = trendDir >= 0 ? 1 : -1
+
+// ==========================================
+// 3. ALWAYS-ACTIVE ENTRY, SL, TP1, TP2, TP3
+// ==========================================
+float anchorLow  = not na(lastPL) ? lastPL : ta.lowest(low, 20)
+float anchorHigh = not na(lastPH) ? lastPH : ta.highest(high, 20)
+
+var float entryPx   = na
+var float slPx      = na
+var float tp1Px     = na
+var float tp2Px     = na
+var float tp3Px     = na
+var bool  beReached = false
+var float trailPx   = na
+var int   lastDir   = 0
+
+bool resetTrade = (activeDir != lastDir) or na(entryPx) or na(slPx)
+
+if isClosed and resetTrade
+    lastDir   := activeDir
+    beReached := false
+    if activeDir == 1
+        entryPx := close
+        slPx    := anchorLow - atr * slBufferAtr
+        if slPx >= entryPx
+            slPx := entryPx - atr * 1.5
+        float risk = math.max(entryPx - slPx, syminfo.mintick * 10)
+        tp1Px   := entryPx + risk * tp1Mult
+        tp2Px   := entryPx + risk * tp2Mult
+        tp3Px   := entryPx + risk * tp3Mult
+        trailPx := entryPx
+    else
+        entryPx := close
+        slPx    := anchorHigh + atr * slBufferAtr
+        if slPx <= entryPx
+            slPx := entryPx + atr * 1.5
+        float risk = math.max(slPx - entryPx, syminfo.mintick * 10)
+        tp1Px   := entryPx - risk * tp1Mult
+        tp2Px   := entryPx - risk * tp2Mult
+        tp3Px   := entryPx - risk * tp3Mult
+        trailPx := entryPx
+
+float initRisk = math.abs(entryPx - slPx)
+
+if isClosed and not na(entryPx) and not na(slPx)
+    if activeDir == 1
+        if not beReached and high >= entryPx + initRisk * beTriggerR
+            beReached := true
+            trailPx   := entryPx
+        if beReached
+            float pivTrail  = not na(lastPL) ? lastPL - atr * 0.15 : entryPx
+            float atrTrail  = close - atr * trailAtrMult
+            float candTrail = trailMode == "Swing Pivot" ? pivTrail :
+                              trailMode == "ATR Only"    ? atrTrail :
+                              math.max(pivTrail, atrTrail)
+            float nextTrail = math.max(trailPx, entryPx)
+            if candTrail > nextTrail
+                nextTrail := candTrail
+            trailPx := nextTrail
+    else
+        if not beReached and low <= entryPx - initRisk * beTriggerR
+            beReached := true
+            trailPx   := entryPx
+        if beReached
+            float pivTrail  = not na(lastPH) ? lastPH + atr * 0.15 : entryPx
+            float atrTrail  = close + atr * trailAtrMult
+            float candTrail = trailMode == "Swing Pivot" ? pivTrail :
+                              trailMode == "ATR Only"    ? atrTrail :
+                              math.min(pivTrail, atrTrail)
+            float nextTrail = math.min(trailPx, entryPx)
+            if candTrail < nextTrail
+                nextTrail := candTrail
+            trailPx := nextTrail
+
+float moveSlToPx = beReached ? trailPx : entryPx
+
+// Targeted Swing Range & Weekly Swing
+float swingHighPx   = anchorHigh
+float swingLowPx    = anchorLow
+float swingMidPx    = (swingHighPx + swingLowPx) * 0.5
+float targetSwingPx = activeDir == 1 ? swingHighPx : swingLowPx
+
+[wHighClosed, wLowClosed] = request.security(syminfo.tickerid, "1W", [high[1], low[1]], lookahead=barmerge.lookahead_off)
+float weekTargetPx = activeDir == 1 ? wHighClosed : wLowClosed
+
+// ==========================================
+// 4. CLEAN TERMINAL LINES, RANGE & WK SWING
+// ==========================================
+var line  lSL    = na
+var line  lEntry = na
+var line  lTP1   = na
+var line  lTP2   = na
+var line  lTP3   = na
+
+var label lbSL    = na
+var label lbEntry = na
+var label lbTP1   = na
+var label lbTP2   = na
+var label lbTP3   = na
+
+var line  lRngTop  = na
+var line  lRngBot  = na
+var line  lRngMid  = na
+var label lbRngTop = na
+var label lbRngBot = na
+
+var line  lWkHi  = na
+var line  lWkLo  = na
+var label lbWkHi = na
+var label lbWkLo = na
+
+f_draw_level(line ln, label lb, float priceVal, string titleTxt, color col) =>
+    int xStart = math.max(bar_index - 28, 0)
+    int xEnd   = bar_index + 12
+    line.delete(ln)
+    label.delete(lb)
+    line newLn  = line.new(xStart, priceVal, xEnd, priceVal, xloc=xloc.bar_index, extend=extend.none, color=col, width=2, style=line.style_solid)
+    label newLb = label.new(xEnd, priceVal, titleTxt + "  " + str.tostring(priceVal, format.mintick), xloc=xloc.bar_index, style=label.style_label_left, color=c_term_bg, textcolor=c_term_txt, size=size.small)
+    [newLn, newLb]
+
+if barstate.islast
+    line.delete(lSL)
+    line.delete(lEntry)
+    line.delete(lTP1)
+    line.delete(lTP2)
+    line.delete(lTP3)
+    label.delete(lbSL)
+    label.delete(lbEntry)
+    label.delete(lbTP1)
+    label.delete(lbTP2)
+    label.delete(lbTP3)
+
+    lSL     := na
+    lEntry  := na
+    lTP1    := na
+    lTP2    := na
+    lTP3    := na
+    lbSL    := na
+    lbEntry := na
+    lbTP1   := na
+    lbTP2   := na
+    lbTP3   := na
+
+    if showSignalLevels and not na(entryPx) and not na(slPx)
+        [nSL, lb1]    = f_draw_level(na, na, slPx, "SL", c_sl)
+        [nEntry, lb2] = f_draw_level(na, na, entryPx, "Entry (" + signalSide + ")", c_entry)
+        [nTP1, lb3]   = f_draw_level(na, na, tp1Px, "TP1", c_tp1)
+        [nTP2, lb4]   = f_draw_level(na, na, tp2Px, "TP2", c_tp2)
+        [nTP3, lb5]   = f_draw_level(na, na, tp3Px, "TP3", c_tp3)
+        lSL     := nSL
+        lEntry  := nEntry
+        lTP1    := nTP1
+        lTP2    := nTP2
+        lTP3    := nTP3
+        lbSL    := lb1
+        lbEntry := lb2
+        lbTP1   := lb3
+        lbTP2   := lb4
+        lbTP3   := lb5
+
+// Optional Swing Range (OFF by default)
+if barstate.islast
+    line.delete(lRngTop)
+    line.delete(lRngBot)
+    line.delete(lRngMid)
+    label.delete(lbRngTop)
+    label.delete(lbRngBot)
+
+    if showRange and not na(swingHighPx) and not na(swingLowPx)
+        int rStart = math.max(bar_index - 60, 0)
+        int rEnd   = bar_index + 12
+        lRngTop  := line.new(rStart, swingHighPx, rEnd, swingHighPx, xloc=xloc.bar_index, color=color.new(c_rng_line, 20), width=1, style=line.style_dashed)
+        lRngBot  := line.new(rStart, swingLowPx, rEnd, swingLowPx, xloc=xloc.bar_index, color=color.new(c_rng_line, 20), width=1, style=line.style_dashed)
+        lRngMid  := line.new(rStart, swingMidPx, rEnd, swingMidPx, xloc=xloc.bar_index, color=color.new(c_term_mut, 45), width=1, style=line.style_dotted)
+        lbRngTop := label.new(rStart, swingHighPx, "SWING HIGH", xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+        lbRngBot := label.new(rStart, swingLowPx, "SWING LOW", xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+
+// Optional Weekly Swing Points (OFF by default)
+if barstate.islast
+    line.delete(lWkHi)
+    line.delete(lWkLo)
+    label.delete(lbWkHi)
+    label.delete(lbWkLo)
+
+    if showWkSwing and not na(wHighClosed) and not na(wLowClosed)
+        int wStart = math.max(bar_index - 80, 0)
+        int wEnd   = bar_index + 12
+        lWkHi  := line.new(wStart, wHighClosed, wEnd, wHighClosed, xloc=xloc.bar_index, color=c_wk_swing, width=1, style=line.style_dashed)
+        lWkLo  := line.new(wStart, wLowClosed, wEnd, wLowClosed, xloc=xloc.bar_index, color=c_wk_swing, width=1, style=line.style_dashed)
+        lbWkHi := label.new(wStart, wHighClosed, "W-SWING HIGH " + str.tostring(wHighClosed, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+        lbWkLo := label.new(wStart, wLowClosed, "W-SWING LOW " + str.tostring(wLowClosed, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+
+// Historic signals (OFF by default)
+plotshape(showHist and newBuySignal, title="Historic BUY", style=shape.triangleup, location=location.belowbar, color=c_tp2, size=size.tiny, text="BUY")
+plotshape(showHist and newSellSignal, title="Historic SELL", style=shape.triangledown, location=location.abovebar, color=c_sl, size=size.tiny, text="SELL")
+
+// ==========================================
+// 5. CLOSED-CANDLE PO3 & 7-TF STATE ENGINE
+// ==========================================
+f_po3_closed() =>
+    var string _po3 = "NONE"
+    var int    _dir = 0
+    if barstate.isconfirmed
+        float _rng    = ta.highest(high, 8) - ta.lowest(low, 8)
+        float _avgRng = ta.sma(high - low, 20)
+        float _prevHi = ta.highest(high[1], 4)
+        float _prevLo = ta.lowest(low[1], 4)
+        bool _sweepHigh = high > _prevHi and close < _prevHi
+        bool _sweepLow  = low < _prevLo and close > _prevLo
+        bool _expBull   = close > open and (high - low) > _avgRng * 1.25 and close > ta.highest(high[1], 2)
+        bool _expBear   = close < open and (high - low) > _avgRng * 1.25 and close < ta.lowest(low[1], 2)
+        bool _accum     = _rng < _avgRng * 2.2
+
+        if _expBull
+            _po3 := "DIST ▲"
+            _dir := 1
+        else if _expBear
+            _po3 := "DIST ▼"
+            _dir := -1
+        else if _sweepLow
+            _po3 := "MANIP ▲"
+            _dir := 1
+        else if _sweepHigh
+            _po3 := "MANIP ▼"
+            _dir := -1
+        else if _accum
+            _po3 := "ACCUM"
+            _dir := 0
+        else
+            _po3 := "NONE"
+            _dir := 0
+    [_po3, _dir]
+
+f_tf_state() =>
+    float _ph  = ta.pivothigh(high, 5, 5)
+    float _pl  = ta.pivotlow(low, 5, 5)
+    var float _lastPH = na
+    var float _lastPL = na
+    if barstate.isconfirmed and not na(_ph)
+        _lastPH := _ph
+    if barstate.isconfirmed and not na(_pl)
+        _lastPL := _pl
+    var int _dir = 0
+    var string _evt = "RANGE"
+    bool _bBOS   = barstate.isconfirmed and not na(_lastPH) and ta.crossover(close, _lastPH)
+    bool _sBOS   = barstate.isconfirmed and not na(_lastPL) and ta.crossunder(close, _lastPL)
+    bool _bCHoCH = _bBOS and _dir == -1
+    bool _sCHoCH = _sBOS and _dir == 1
+    if _bCHoCH
+        _dir := 1
+        _evt := "CHoCH ▲"
+    else if _bBOS
+        _dir := 1
+        _evt := "BOS ▲"
+    else if _sCHoCH
+        _dir := -1
+        _evt := "CHoCH ▼"
+    else if _sBOS
+        _dir := -1
+        _evt := "BOS ▼"
+    [_dir, _evt, close]
+
+f_dist_trade_tf(int pLen, int aLen, float slBuf, float t1M, float t2M, float t3M, float beR, string tMode, float tAtrM) =>
+    bool  _ok   = barstate.isconfirmed
+    float _atr  = ta.atr(aLen)
+    float _ph   = ta.pivothigh(high, pLen, pLen)
+    float _pl   = ta.pivotlow(low, pLen, pLen)
+
+    var float _lastPH = na
+    var float _lastPL = na
+    if _ok and not na(_ph)
+        _lastPH := _ph
+    if _ok and not na(_pl)
+        _lastPL := _pl
+
+    float _rng      = ta.highest(high, 8) - ta.lowest(low, 8)
+    float _avgRng   = ta.sma(high - low, 20)
+    float _prevHi   = ta.highest(high[1], 4)
+    float _prevLo   = ta.lowest(low[1], 4)
+    bool  _sweepHi  = high > _prevHi and close < _prevHi
+    bool  _sweepLo  = low < _prevLo and close > _prevLo
+    bool  _expBull  = close > open and (high - low) > _avgRng * 1.25 and close > ta.highest(high[1], 2)
+    bool  _expBear  = close < open and (high - low) > _avgRng * 1.25 and close < ta.lowest(low[1], 2)
+    bool  _accum    = _rng < _avgRng * 2.2
+
+    var string _po3 = "NONE"
+    var int    _dir = 0
+    if _ok
+        if _expBull
+            _po3 := "DIST ▲"
+            _dir := 1
+        else if _expBear
+            _po3 := "DIST ▼"
+            _dir := -1
+        else if _sweepLo
+            _po3 := "MANIP ▲"
+            _dir := 1
+        else if _sweepHi
+            _po3 := "MANIP ▼"
+            _dir := -1
+        else if _accum
+            _po3 := "ACCUM"
+            _dir := 0
+        else
+            _po3 := "NONE"
+            _dir := 0
+
+    bool _isDist = str.startswith(_po3, "DIST") and _dir != 0
+
+    var float _ent   = na
+    var float _sl    = na
+    var float _tp1   = na
+    var float _tp2   = na
+    var float _tp3   = na
+    var float _ret   = na
+    var bool  _be    = false
+    var float _trPx  = na
+    var int   _prevD = 0
+
+    if _ok and _isDist and (_dir != _prevD or na(_ent))
+        _prevD := _dir
+        _be    := false
+        _ent   := close
+        if _dir == 1
+            float _ancL = not na(_lastPL) ? _lastPL : ta.lowest(low, 20)
+            _sl := _ancL - _atr * slBuf
+            if _sl >= _ent
+                _sl := _ent - _atr * 1.5
+            float _rk = math.max(_ent - _sl, syminfo.mintick * 10)
+            _tp1 := _ent + _rk * t1M
+            _tp2 := _ent + _rk * t2M
+            _tp3 := _ent + _rk * t3M
+            _ret := not na(_lastPH) and _lastPH < _ent ? _lastPH : (_ent - _rk * 0.5)
+            _trPx := _ent
+        else
+            float _ancH = not na(_lastPH) ? _lastPH : ta.highest(high, 20)
+            _sl := _ancH + _atr * slBuf
+            if _sl <= _ent
+                _sl := _ent + _atr * 1.5
+            float _rk = math.max(_sl - _ent, syminfo.mintick * 10)
+            _tp1 := _ent - _rk * t1M
+            _tp2 := _ent - _rk * t2M
+            _tp3 := _ent - _rk * t3M
+            _ret := not na(_lastPL) and _lastPL > _ent ? _lastPL : (_ent + _rk * 0.5)
+            _trPx := _ent
+
+    if _ok and not na(_ent) and not na(_sl)
+        float _initRk = math.abs(_ent - _sl)
+        if _dir == 1
+            if not _be and high >= _ent + _initRk * beR
+                _be   := true
+                _trPx := _ent
+            if _be
+                float _pivT = not na(_lastPL) ? _lastPL - _atr * 0.15 : _ent
+                float _atrT = close - _atr * tAtrM
+                float _cand = tMode == "Swing Pivot" ? _pivT : tMode == "ATR Only" ? _atrT : math.max(_pivT, _atrT)
+                _trPx := math.max(_trPx, _ent, _cand)
+        else if _dir == -1
+            if not _be and low <= _ent - _initRk * beR
+                _be   := true
+                _trPx := _ent
+            if _be
+                float _pivT = not na(_lastPH) ? _lastPH + _atr * 0.15 : _ent
+                float _atrT = close + _atr * tAtrM
+                float _cand = tMode == "Swing Pivot" ? _pivT : tMode == "ATR Only" ? _atrT : math.min(_pivT, _atrT)
+                _trPx := math.min(_trPx, _ent, _cand)
+
+    float _mvSl = _be ? _trPx : _ent
+    [_ent, _sl, _tp1, _tp2, _tp3, _ret, _mvSl, _be ? 1.0 : 0.0, _trPx, _dir]
+
+[d5, e5, c5]     = request.security(syminfo.tickerid, "5",   f_tf_state(), lookahead=barmerge.lookahead_off)
+[d15, e15, c15]   = request.security(syminfo.tickerid, "15",  f_tf_state(), lookahead=barmerge.lookahead_off)
+[d30, e30, c30]   = request.security(syminfo.tickerid, "30",  f_tf_state(), lookahead=barmerge.lookahead_off)
+[d60, e60, c60]   = request.security(syminfo.tickerid, "60",  f_tf_state(), lookahead=barmerge.lookahead_off)
+[d240, e240, c240] = request.security(syminfo.tickerid, "240", f_tf_state(), lookahead=barmerge.lookahead_off)
+[d1D, e1D, c1D]   = request.security(syminfo.tickerid, "1D",  f_tf_state(), lookahead=barmerge.lookahead_off)
+[d1W, e1W, c1W]   = request.security(syminfo.tickerid, "1W",  f_tf_state(), lookahead=barmerge.lookahead_off)
+
+[po3_30,  po3_d30]  = request.security(syminfo.tickerid, "30",  f_po3_closed(), lookahead=barmerge.lookahead_off)
+[po3_60,  po3_d60]  = request.security(syminfo.tickerid, "60",  f_po3_closed(), lookahead=barmerge.lookahead_off)
+[po3_240, po3_d240] = request.security(syminfo.tickerid, "240", f_po3_closed(), lookahead=barmerge.lookahead_off)
+
+[dtE_240, dtSL_240, dtT1_240, dtT2_240, dtT3_240, dtRet_240, dtMv_240, dtBe_240, dtTr_240, dtDir_240] = request.security(syminfo.tickerid, "240", f_dist_trade_tf(pivotLen, atrLen, slBufferAtr, tp1Mult, tp2Mult, tp3Mult, beTriggerR, trailMode, trailAtrMult), lookahead=barmerge.lookahead_off)
+[dtE_60,  dtSL_60,  dtT1_60,  dtT2_60,  dtT3_60,  dtRet_60,  dtMv_60,  dtBe_60,  dtTr_60,  dtDir_60]  = request.security(syminfo.tickerid, "60",  f_dist_trade_tf(pivotLen, atrLen, slBufferAtr, tp1Mult, tp2Mult, tp3Mult, beTriggerR, trailMode, trailAtrMult), lookahead=barmerge.lookahead_off)
+[dtE_30,  dtSL_30,  dtT1_30,  dtT2_30,  dtT3_30,  dtRet_30,  dtMv_30,  dtBe_30,  dtTr_30,  dtDir_30]  = request.security(syminfo.tickerid, "30",  f_dist_trade_tf(pivotLen, atrLen, slBufferAtr, tp1Mult, tp2Mult, tp3Mult, beTriggerR, trailMode, trailAtrMult), lookahead=barmerge.lookahead_off)
+
+bool h4Dist  = str.startswith(po3_240, "DIST") and po3_d240 != 0
+bool h1Dist  = str.startswith(po3_60,  "DIST") and po3_d60  != 0
+bool m30Dist = str.startswith(po3_30,  "DIST") and po3_d30  != 0
+
+string distTfName    = h4Dist ? "H4" : h1Dist ? "1H" : m30Dist ? "M30" : "NONE"
+int    distDir       = h4Dist ? po3_d240 : h1Dist ? po3_d60 : m30Dist ? po3_d30 : 0
+bool   hasDist       = distTfName != "NONE" and distDir != 0
+bool   m5AlignedDist = hasDist and (d5 == distDir)
+
+float distEntry = h4Dist ? dtE_240  : h1Dist ? dtE_60  : m30Dist ? dtE_30  : na
+float distSL    = h4Dist ? dtSL_240 : h1Dist ? dtSL_60 : m30Dist ? dtSL_30 : na
+float distTP1   = h4Dist ? dtT1_240 : h1Dist ? dtT1_60 : m30Dist ? dtT1_30 : na
+float distTP2   = h4Dist ? dtT2_240 : h1Dist ? dtT2_60 : m30Dist ? dtT2_30 : na
+float distTP3   = h4Dist ? dtT3_240 : h1Dist ? dtT3_60 : m30Dist ? dtT3_30 : na
+float distRetPx = h4Dist ? dtRet_240: h1Dist ? dtRet_60: m30Dist ? dtRet_30: na
+float distMvPx  = h4Dist ? dtMv_240 : h1Dist ? dtMv_60 : m30Dist ? dtMv_30 : na
+bool  distBeOn  = (h4Dist ? dtBe_240 : h1Dist ? dtBe_60 : m30Dist ? dtBe_30 : 0.0) > 0.5
+
+float zoneTol = na(atr) ? syminfo.mintick * 20 : atr * 0.25
+string retestStateTxt = not hasDist or na(distRetPx) ? "N/A" :
+     distDir == 1 ? (math.abs(close - distRetPx) <= zoneTol or (low <= distRetPx + zoneTol and close >= distSL) ? "AT RETEST" :
+                     close > distRetPx ? "AWAIT RETEST" : "BELOW RETEST") :
+     (math.abs(close - distRetPx) <= zoneTol or (high >= distRetPx - zoneTol and close <= distSL) ? "AT RETEST" :
+      close < distRetPx ? "AWAIT RETEST" : "ABOVE RETEST")
+
+string slMoveActionTxt = not hasDist or na(distMvPx) ? "NO DIST TF" :
+     (distBeOn ? "TRAIL @ " : "BE @ ") + str.tostring(distMvPx, format.mintick) +
+     " | WHEN: " + distTfName + " CLOSE >=" + str.tostring(beTriggerR) + "R + " + trailMode
+
+// Plot Distribution TF Levels & Retest on Chart when active
+var line  ldSL  = na
+var line  ldEnt = na
+var line  ldT1  = na
+var line  ldT2  = na
+var line  ldT3  = na
+var line  ldRet = na
+
+var label lbdSL  = na
+var label lbdEnt = na
+var label lbdT1  = na
+var label lbdT2  = na
+var label lbdT3  = na
+var label lbdRet = na
+
+if barstate.islast
+    line.delete(ldSL)
+    line.delete(ldEnt)
+    line.delete(ldT1)
+    line.delete(ldT2)
+    line.delete(ldT3)
+    line.delete(ldRet)
+    label.delete(lbdSL)
+    label.delete(lbdEnt)
+    label.delete(lbdT1)
+    label.delete(lbdT2)
+    label.delete(lbdT3)
+    label.delete(lbdRet)
+
+    ldSL   := na
+    ldEnt  := na
+    ldT1   := na
+    ldT2   := na
+    ldT3   := na
+    ldRet  := na
+    lbdSL  := na
+    lbdEnt := na
+    lbdT1  := na
+    lbdT2  := na
+    lbdT3  := na
+    lbdRet := na
+
+    if showDistPlot and hasDist and not na(distEntry) and not na(distSL)
+        int dx1 = math.max(bar_index - 20, 0)
+        int dx2 = bar_index + 10
+        string pfx = "[" + distTfName + "] "
+        if showDistLevels
+            ldSL  := line.new(dx1, distSL,    dx2, distSL,    xloc=xloc.bar_index, color=c_sl,    width=1, style=line.style_dashed)
+            ldEnt := line.new(dx1, distEntry, dx2, distEntry, xloc=xloc.bar_index, color=c_entry, width=1, style=line.style_dashed)
+            ldT1  := line.new(dx1, distTP1,   dx2, distTP1,   xloc=xloc.bar_index, color=c_tp1,   width=1, style=line.style_dashed)
+            ldT2  := line.new(dx1, distTP2,   dx2, distTP2,   xloc=xloc.bar_index, color=c_tp2,   width=1, style=line.style_dashed)
+            ldT3  := line.new(dx1, distTP3,   dx2, distTP3,   xloc=xloc.bar_index, color=c_tp3,   width=1, style=line.style_dashed)
+
+            lbdSL  := label.new(dx1, distSL,    pfx + "SL "  + str.tostring(distSL,    format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+            lbdEnt := label.new(dx1, distEntry, pfx + "ENT " + str.tostring(distEntry, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+            lbdT1  := label.new(dx1, distTP1,   pfx + "TP1 " + str.tostring(distTP1,   format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+            lbdT2  := label.new(dx1, distTP2,   pfx + "TP2 " + str.tostring(distTP2,   format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+            lbdT3  := label.new(dx1, distTP3,   pfx + "TP3 " + str.tostring(distTP3,   format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+
+        ldRet  := line.new(dx1, distRetPx, dx2, distRetPx, xloc=xloc.bar_index, color=c_move_sl, width=2, style=line.style_dotted)
+        lbdRet := label.new(dx1, distRetPx, pfx + "RET " + str.tostring(distRetPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_term_bg, textcolor=c_term_txt, size=size.tiny)
+
+// ==========================================
+// 5B. HTF PO3 CANDLE PROJECTION & DELTA
+// ==========================================
+var float[] htfO_arr    = array.new_float()
+var float[] htfH_arr    = array.new_float()
+var float[] htfL_arr    = array.new_float()
+var float[] htfC_arr    = array.new_float()
+var int[]   htfOIdx_arr = array.new_int()
+var int[]   htfHIdx_arr = array.new_int()
+var int[]   htfLIdx_arr = array.new_int()
+var float[] htfD_arr    = array.new_float()
+var int[]   htfT_arr    = array.new_int()
+
+bool htfNewBar = ta.change(time(htfTfInput)) != 0
+
+var float htfCurO     = na
+var float htfCurH     = na
+var float htfCurL     = na
+var int   htfCurOIdx  = na
+var int   htfCurHIdx  = na
+var int   htfCurLIdx  = na
+var float htfCurDelta = 0.0
+var int   htfCurTime  = na
+
+float barDelta = close > open ? volume : close < open ? -volume : 0.0
+
+if htfNewBar
+    if not na(htfCurO)
+        array.unshift(htfO_arr, htfCurO)
+        array.unshift(htfH_arr, htfCurH)
+        array.unshift(htfL_arr, htfCurL)
+        array.unshift(htfC_arr, close[1])
+        array.unshift(htfOIdx_arr, htfCurOIdx)
+        array.unshift(htfHIdx_arr, htfCurHIdx)
+        array.unshift(htfLIdx_arr, htfCurLIdx)
+        array.unshift(htfD_arr, htfCurDelta)
+        array.unshift(htfT_arr, htfCurTime)
+        if array.size(htfO_arr) > 10
+            array.pop(htfO_arr)
+            array.pop(htfH_arr)
+            array.pop(htfL_arr)
+            array.pop(htfC_arr)
+            array.pop(htfOIdx_arr)
+            array.pop(htfHIdx_arr)
+            array.pop(htfLIdx_arr)
+            array.pop(htfD_arr)
+            array.pop(htfT_arr)
+
+    htfCurO     := open
+    htfCurH     := high
+    htfCurL     := low
+    htfCurOIdx  := bar_index
+    htfCurHIdx  := bar_index
+    htfCurLIdx  := bar_index
+    htfCurDelta := barDelta
+    htfCurTime  := time
+else
+    if high > htfCurH or na(htfCurH)
+        htfCurH    := high
+        htfCurHIdx := bar_index
+    if low < htfCurL or na(htfCurL)
+        htfCurL    := low
+        htfCurLIdx := bar_index
+    htfCurDelta += barDelta
+
+f_fmt_delta(float val) =>
+    string sgn = val > 0 ? "+" : ""
+    float absV = math.abs(val)
+    absV >= 1000000 ? sgn + str.format("{0,number,#.#}M", val / 1000000) :
+     absV >= 1000    ? sgn + str.format("{0,number,#.#}K", val / 1000) :
+     sgn + str.tostring(val)
+
+var box[]   htfBoxes  = array.new_box()
+var line[]  htfLines  = array.new_line()
+var label[] htfLabels = array.new_label()
+
+if barstate.islast
+    if array.size(htfBoxes) > 0
+        for i = 0 to array.size(htfBoxes) - 1
+            box.delete(array.get(htfBoxes, i))
+        array.clear(htfBoxes)
+    if array.size(htfLines) > 0
+        for i = 0 to array.size(htfLines) - 1
+            line.delete(array.get(htfLines, i))
+        array.clear(htfLines)
+    if array.size(htfLabels) > 0
+        for i = 0 to array.size(htfLabels) - 1
+            label.delete(array.get(htfLabels, i))
+        array.clear(htfLabels)
+
+    if showHtfPo3
+        int cWidth = 6
+        int cGap   = 10
+        int totMins = timeframe.in_seconds(htfTfInput) / 60
+        string tfLbl = totMins >= 1440 ? str.tostring(totMins / 1440) + "D" :
+         totMins >= 60   ? str.tostring(totMins / 60) + "H" :
+         str.tostring(totMins) + "m"
+
+        for p = 0 to htfCountIn - 1
+            bool isLiveC = (p == htfCountIn - 1)
+            float dO = na, float dH = na, float dL = na, float dC = na
+            int dOIdx = na, int dHIdx = na, int dLIdx = na
+            float dDel = 0.0
+            int dTime = na
+            bool hasItem = false
+
+            if isLiveC and not na(htfCurO)
+                hasItem := true
+                dO := htfCurO, dH := htfCurH, dL := htfCurL, dC := close
+                dOIdx := htfCurOIdx, dHIdx := htfCurHIdx, dLIdx := htfCurLIdx
+                dDel := htfCurDelta, dTime := htfCurTime
+            else if not isLiveC
+                int hIdx = (htfCountIn - 2) - p
+                if hIdx >= 0 and hIdx < array.size(htfO_arr)
+                    hasItem := true
+                    dO := array.get(htfO_arr, hIdx)
+                    dH := array.get(htfH_arr, hIdx)
+                    dL := array.get(htfL_arr, hIdx)
+                    dC := array.get(htfC_arr, hIdx)
+                    dOIdx := array.get(htfOIdx_arr, hIdx)
+                    dHIdx := array.get(htfHIdx_arr, hIdx)
+                    dLIdx := array.get(htfLIdx_arr, hIdx)
+                    dDel := array.get(htfD_arr, hIdx)
+                    dTime := array.get(htfT_arr, hIdx)
+
+            if hasItem
+                int x1 = last_bar_index + htfOffsetIn + (p * (cWidth + cGap))
+                int x2 = x1 + cWidth
+                int xm = (x1 + x2) / 2
+                int xl = x2 + 1
+
+                color bCol = dC >= dO ? htfBullCol : htfBearCol
+                color wCol = isLiveC ? bCol : color.new(bCol, 70)
+                int bTr    = isLiveC ? htfLiveTrans : 85
+
+                array.push(htfLines, line.new(xm, dH, xm, dL, color=wCol, width=2))
+                array.push(htfBoxes, box.new(x1, math.max(dO, dC), x2, math.min(dO, dC), border_color=wCol, bgcolor=color.new(bCol, bTr)))
+
+                if isLiveC
+                    array.push(htfLines, line.new(dOIdx, dO, x1, dO, color=c_htf_neut, style=line.style_dashed))
+                    array.push(htfLines, line.new(dHIdx, dH, xm, dH, color=htfBullCol, style=line.style_dashed))
+                    array.push(htfLines, line.new(dLIdx, dL, xm, dL, color=htfBearCol, style=line.style_dashed))
+                    array.push(htfLines, line.new(bar_index, dC, x2, dC, color=bCol, style=line.style_dashed))
+
+                    if htfLabelsIn
+                        array.push(htfLabels, label.new(xl, dO, "Open: " + str.tostring(dO, format.mintick), color=color.new(#000000, 100), textcolor=c_htf_neut, style=label.style_label_left, size=size.small))
+                        array.push(htfLabels, label.new(xl, dH, "High: " + str.tostring(dH, format.mintick), color=color.new(#000000, 100), textcolor=htfBullCol, style=label.style_label_left, size=size.small))
+                        array.push(htfLabels, label.new(xl, dL, "Low: " + str.tostring(dL, format.mintick), color=color.new(#000000, 100), textcolor=htfBearCol, style=label.style_label_left, size=size.small))
+                        array.push(htfLabels, label.new(xl, dC, "Close: " + str.tostring(dC, format.mintick), color=color.new(#000000, 100), textcolor=bCol, style=label.style_label_left, size=size.small))
+
+                string hdrTxt = tfLbl + (not isLiveC ? "\n" + str.format_time(dTime, "HH:mm", syminfo.timezone) : "")
+                color hdrCol  = isLiveC ? c_htf_neut : color.new(c_htf_neut, 60)
+                array.push(htfLabels, label.new(xm, dH, hdrTxt, color=color.new(#000000, 100), textcolor=hdrCol, style=label.style_label_down, size=size.normal))
+
+                if htfDeltaIn
+                    color dCol  = dDel >= 0 ? htfBullCol : htfBearCol
+                    color fdCol = isLiveC ? dCol : color.new(dCol, 60)
+                    array.push(htfLabels, label.new(xm, dL, "Delta: " + f_fmt_delta(dDel), color=color.new(#000000, 100), textcolor=fdCol, style=label.style_label_up, size=size.normal))
+
+// ==========================================
+// 6. TRADING TERMINAL HUD DASHBOARD
+// ==========================================
+f_tbl_pos(string p) =>
+    p == "Top Right" ? position.top_right :
+     p == "Bottom Right" ? position.bottom_right :
+     p == "Top Left" ? position.top_left : position.bottom_left
+
+f_txt_sz(string s) =>
+    s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
+
+f_bias_txt(int d) =>
+    d == 1 ? "BULL" : d == -1 ? "BEAR" : "NEUTRAL"
+
+f_bias_col(int d) =>
+    d == 1 ? color.new(c_tp2, 72) : d == -1 ? color.new(c_sl, 72) : color.new(c_term_hdr, 10)
+
+f_po3_col(string pTxt, int pDir) =>
+    pTxt == "NONE" ? c_term_bg :
+     pDir == 1 ? color.new(c_tp2, 70) :
+     pDir == -1 ? color.new(c_sl, 70) : color.new(c_move_sl, 70)
+
+int  refDir          = alignM5toH4 ? d240 : activeDir
+bool m5AlignedToH4   = d5 == d240 and d240 != 0
+bool m5Aligned       = alignM5toH4 ? (m5AlignedToH4 and d5 == activeDir) : (d5 == activeDir and d5 != 0)
+bool m5RetestExpected = m5Aligned and not na(entryPx) and
+     ((refDir == 1 and c5 > entryPx) or (refDir == -1 and c5 < entryPx))
+
+string m5RetestTxt = alignM5toH4 and not m5AlignedToH4 ? "WAIT (M5 != H4)" :
+     not m5Aligned ? "WAIT (M5 BIAS)" :
+     m5RetestExpected ? "H4-ALIGNED // RETEST " + str.tostring(entryPx, format.mintick) :
+     "H4-ALIGNED // AT ENTRY"
+
+var table dash = na
+if showDash and barstate.islast
+    table.delete(dash)
+    dash := table.new(f_tbl_pos(dashPos), 4, 19, bgcolor=color.new(c_term_bg, 4), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=1)
+    ts = f_txt_sz(dashSize)
+
+    table.cell(dash, 0, 0, "TF", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 1, 0, "BIAS", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 2, 0, "STRUCT", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 3, 0, "ACTION", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+
+    tfs  = array.from("M5", "M15", "M30", "H1", "H4", "D1", "W1")
+    dirs = array.from(d5, d15, d30, d60, d240, d1D, d1W)
+    evts = array.from(e5, e15, e30, e60, e240, e1D, e1W)
+
+    for i = 0 to 6
+        int r  = i + 1
+        int dv = array.get(dirs, i)
+        bool isM5Row = i == 0
+        string actTxt = isM5Row and alignM5toH4 and not m5AlignedToH4 ? "H4-WAIT" :
+             dv == 1 ? "BUY" : dv == -1 ? "SELL" : "WAIT"
+        table.cell(dash, 0, r, array.get(tfs, i), text_color=c_term_txt, text_size=ts)
+        table.cell(dash, 1, r, f_bias_txt(dv), bgcolor=f_bias_col(dv), text_color=c_term_txt, text_size=ts)
+        table.cell(dash, 2, r, array.get(evts, i), text_color=c_term_txt, text_size=ts)
+        table.cell(dash, 3, r, actTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 8: Active Signal & Entry/SL/TP1
+    table.cell(dash, 0, 8, signalSide, bgcolor=activeDir == 1 ? color.new(c_tp2, 68) : color.new(c_sl, 68), text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 1, 8, "E:" + str.tostring(entryPx, format.mintick), text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 2, 8, "SL:" + str.tostring(slPx, format.mintick), text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 3, 8, "T1:" + str.tostring(tp1Px, format.mintick), text_color=c_term_txt, text_size=ts)
+
+    // Row 9: Reason for BUY / SELL
+    table.cell(dash, 0, 9, "REASON", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 9, 3, 9)
+    table.cell(dash, 1, 9, signalSide + " — " + reasonTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 10: Move SL Price
+    string moveSlLabel = beReached ? "TRAIL SL:" : "MOVE TO (" + str.tostring(beTriggerR) + "R):"
+    table.cell(dash, 0, 10, "SL MOVE", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 1, 10, moveSlLabel, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 2, 10, 3, 10)
+    table.cell(dash, 2, 10, str.tostring(moveSlToPx, format.mintick), text_color=c_term_txt, text_size=ts)
+
+    // Row 11: Targeted Swing Range & Target
+    string rngTxt = str.tostring(swingLowPx, format.mintick) + " - " + str.tostring(swingHighPx, format.mintick) + " | TGT:" + str.tostring(targetSwingPx, format.mintick)
+    table.cell(dash, 0, 11, "SWING", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 11, 3, 11)
+    table.cell(dash, 1, 11, rngTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 12: Weekly Swing Range & Weekly Target
+    string wkTxt = str.tostring(wLowClosed, format.mintick) + " - " + str.tostring(wHighClosed, format.mintick) + " | W-TGT:" + str.tostring(weekTargetPx, format.mintick)
+    table.cell(dash, 0, 12, "WK SWG", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 12, 3, 12)
+    table.cell(dash, 1, 12, wkTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 13: Closed-Candle PO3 Status on M30, H1, H4
+    table.cell(dash, 0, 13, "PO3", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 1, 13, "M30:" + po3_30, bgcolor=f_po3_col(po3_30, po3_d30), text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 2, 13, "H1:" + po3_60, bgcolor=f_po3_col(po3_60, po3_d60), text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 3, 13, "H4:" + po3_240, bgcolor=f_po3_col(po3_240, po3_d240), text_color=c_term_txt, text_size=ts)
+
+    // Row 14: M5 Entry Retest Expectation (H4-Aligned)
+    table.cell(dash, 0, 14, "M5 RET", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 14, 3, 14)
+    table.cell(dash, 1, 14, m5RetestTxt, bgcolor=m5RetestExpected ? color.new(c_move_sl, 68) : c_term_bg, text_color=c_term_txt, text_size=ts)
+
+    // Row 15: Active Distribution TF (H4 > 1H > M30) & M5 Alignment
+    string distSideTxt = distDir == 1 ? "BULL" : distDir == -1 ? "BEAR" : "NONE"
+    string distTfCell  = hasDist ? distTfName + " (" + distSideTxt + ")" : "NONE"
+    string m5AlnCell   = not hasDist ? "M5: N/A" : (m5AlignedDist ? "M5: ALIGNED" : "M5: NOT ALIGNED")
+    color  distBgCol   = not hasDist ? c_term_bg :
+         m5AlignedDist ? (distDir == 1 ? color.new(c_tp2, 68) : color.new(c_sl, 68)) : color.new(c_move_sl, 72)
+
+    table.cell(dash, 0, 15, "DIST TF", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.cell(dash, 1, 15, distTfCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 2, 15, 3, 15)
+    table.cell(dash, 2, 15, m5AlnCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts)
+
+    // Row 16: Distribution TF SL & Entry
+    string dSlEntTxt = hasDist ?
+         "SL:" + str.tostring(distSL, format.mintick) + " | ENT:" + str.tostring(distEntry, format.mintick) : "SL:- | ENT:-"
+    table.cell(dash, 0, 16, "D-LVL 1", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 16, 3, 16)
+    table.cell(dash, 1, 16, dSlEntTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 17: Distribution TF TP1, TP2, TP3
+    string dTpTxt = hasDist ?
+         "T1:" + str.tostring(distTP1, format.mintick) + " | T2:" + str.tostring(distTP2, format.mintick) + " | T3:" + str.tostring(distTP3, format.mintick) :
+         "T1:- | T2:- | T3:-"
+    table.cell(dash, 0, 17, "D-TPS", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 17, 3, 17)
+    table.cell(dash, 1, 17, dTpTxt, text_color=c_term_txt, text_size=ts)
+
+    // Row 18: Point of Retest + Where & When to Move / Trail SL on Dist TF
+    string dMgmtTxt = hasDist ?
+         "RET:" + str.tostring(distRetPx, format.mintick) + " (" + retestStateTxt + ") // " + slMoveActionTxt :
+         "RET:- // NO ACTIVE DISTRIBUTION TF"
+    table.cell(dash, 0, 18, "D-MGMT", bgcolor=c_term_hdr, text_color=c_term_txt, text_size=ts)
+    table.merge_cells(dash, 1, 18, 3, 18)
+    table.cell(dash, 1, 18, dMgmtTxt, bgcolor=m5AlignedDist ? color.new(c_move_sl, 75) : c_term_bg, text_color=c_term_txt, text_size=ts)
