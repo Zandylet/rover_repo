@@ -1,5 +1,5 @@
 //@version=5
-indicator("TERMINAL SMC HUD // Swapped Split Edition", overlay=true, max_labels_count=220, max_lines_count=85, max_boxes_count=20)
+indicator("TERMINAL SMC HUD // Swapped Split + S/R & iFVG Edition", overlay=true, max_labels_count=250, max_lines_count=100, max_boxes_count=30)
 
 // ==========================================
 // 1. INPUTS
@@ -11,6 +11,13 @@ slBufferAtr  = input.float(0.35, "SL Buffer (x ATR)", minval=0.0, step=0.05, gro
 tp1Mult      = input.float(1.5, "TP1 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
 tp2Mult      = input.float(2.5, "TP2 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
 tp3Mult      = input.float(4.0, "TP3 Risk Multiple", minval=0.5, step=0.25, group=grp_struct)
+
+grp_sr       = "Support, Resistance & Inverse FVG (iFVG)"
+useSRLogic   = input.bool(true, "Use S/R & Inverse S/R in Signal Logic", group=grp_sr)
+useIFVGLogic = input.bool(true, "Use Inverse FVG (iFVG) in Signal Logic", group=grp_sr)
+showSRLevels = input.bool(true, "Show S/R, Inverse S/R & iFVG on Chart", group=grp_sr)
+srZoneAtr    = input.float(0.30, "S/R & Inverse S/R Touch Tolerance (x ATR)", minval=0.05, maxval=1.5, step=0.05, group=grp_sr)
+fvgMinAtr    = input.float(0.20, "Min FVG Gap Size (x ATR)", minval=0.0, maxval=2.0, step=0.05, group=grp_sr)
 
 grp_noise    = "Noise Reduction Filters"
 dispAtrMult  = input.float(0.10, "Break Displacement Buffer (x ATR)", minval=0.0, maxval=1.0, step=0.05, group=grp_noise)
@@ -83,15 +90,22 @@ c_rng_line  = #4b5563
 c_sig_hi    = #f59e0b
 c_vp_poc    = #ea580c
 c_vp_va     = #0284c7
+c_sup_col   = #059669
+c_res_col   = #dc2626
+c_inv_sr    = #d97706
+c_ifvg_bull = #10b981
+c_ifvg_bear = #ef4444
 
 // ==========================================
-// 2. NON-REPAINTING STRUCTURE & SIGNAL LOGIC (CONFIRMED CLOSE + NOISE FILTERS)
+// 2. NON-REPAINTING S/R, INVERSE S/R & INVERSE FVG (iFVG) ENGINE
 // ==========================================
 bool  isClosed   = barstate.isconfirmed
 float atr        = ta.atr(atrLen)
 float barRange   = math.max(high - low, syminfo.mintick)
 float bodySize   = math.abs(close - open)
 bool  strongBody = (bodySize / barRange) >= minBodyRatio
+float dispBuf    = atr * dispAtrMult
+float srTol      = atr * srZoneAtr
 
 float ph = ta.pivothigh(high, pivotLen, pivotLen)
 float pl = ta.pivotlow(low, pivotLen, pivotLen)
@@ -99,24 +113,136 @@ float pl = ta.pivotlow(low, pivotLen, pivotLen)
 var float lastPH = na
 var float lastPL = na
 
-if isClosed and not na(ph)
-    lastPH := ph
-if isClosed and not na(pl)
-    lastPL := pl
+// Standard Support & Resistance + Inverse S/R (S/R Flip) State
+var float supLvl     = na
+var float resLvl     = na
+var float invSupLvl  = na // Former Resistance broken upward -> now Inverse Support
+var float invResLvl  = na // Former Support broken downward -> now Inverse Resistance
+var int   invSrDir   = 0  // 1 = Inverse Support active, -1 = Inverse Resistance active
 
+// Fair Value Gap (FVG) -> Inverse FVG (iFVG) State
+var float bullFvgTop = na
+var float bullFvgBot = na
+var bool  bullFvgAct = false
+
+var float bearFvgTop = na
+var float bearFvgBot = na
+var bool  bearFvgAct = false
+
+var float ifvgTop    = na
+var float ifvgBot    = na
+var int   ifvgDir    = 0  // 1 = Bullish iFVG (broken Bear FVG), -1 = Bearish iFVG (broken Bull FVG)
+var int   ifvgBar    = na
+
+bool bullSrBounce    = false
+bool bearSrReject    = false
+bool bullInvSrFlip   = false
+bool bearInvSrFlip   = false
+bool bullInvSrRetest = false
+bool bearInvSrRetest = false
+bool newBullIFVG     = false
+bool newBearIFVG     = false
+bool bullIFVGRetest  = false
+bool bearIFVGRetest  = false
+
+if isClosed
+    // 1. Update Confirmed Pivot Support & Resistance
+    if not na(ph)
+        lastPH := ph
+        resLvl := ph
+    if not na(pl)
+        lastPL := pl
+        supLvl := pl
+
+    // 2. Detect Inverse S/R (Resistance flipped to Inverse Support, Support flipped to Inverse Resistance)
+    if not na(resLvl) and close > (resLvl + dispBuf) and close[1] <= (resLvl + dispBuf)
+        invSupLvl     := resLvl
+        supLvl        := resLvl
+        invSrDir      := 1
+        bullInvSrFlip := true
+
+    if not na(supLvl) and close < (supLvl - dispBuf) and close[1] >= (supLvl - dispBuf)
+        invResLvl     := supLvl
+        resLvl        := supLvl
+        invSrDir      := -1
+        bearInvSrFlip := true
+
+    // 3. Detect Standard S/R Bounce / Rejection & Inverse S/R Retest on Closed Candle
+    if not na(supLvl) and low <= (supLvl + srTol) and close > supLvl and close > open
+        bullSrBounce := true
+    if not na(resLvl) and high >= (resLvl - srTol) and close < resLvl and close < open
+        bearSrReject := true
+
+    if not na(invSupLvl) and low <= (invSupLvl + srTol) and close > invSupLvl and close > open
+        bullInvSrRetest := true
+    if not na(invResLvl) and high >= (invResLvl - srTol) and close < invResLvl and close < open
+        bearInvSrRetest := true
+
+    // 4. Detect 3-Candle FVG & Track Invalidation into Inverse FVG (iFVG)
+    float minGap = atr * fvgMinAtr
+    // Bullish FVG: candle[0] low > candle[2] high
+    if bar_index >= 2 and low > high[2] and (low - high[2]) >= minGap and close[1] > open[1]
+        bullFvgTop := low
+        bullFvgBot := high[2]
+        bullFvgAct := true
+
+    // Bearish FVG: candle[0] high < candle[2] low
+    if bar_index >= 2 and high < low[2] and (low[2] - high) >= minGap and close[1] < open[1]
+        bearFvgTop := low[2]
+        bearFvgBot := high
+        bearFvgAct := true
+
+    // Bearish FVG invalidated by close above bearFvgTop -> Bullish iFVG
+    if bearFvgAct and not na(bearFvgTop) and close > bearFvgTop
+        ifvgTop     := bearFvgTop
+        ifvgBot     := bearFvgBot
+        ifvgDir     := 1
+        ifvgBar     := bar_index
+        bearFvgAct  := false
+        newBullIFVG := true
+
+    // Bullish FVG invalidated by close below bullFvgBot -> Bearish iFVG
+    if bullFvgAct and not na(bullFvgBot) and close < bullFvgBot
+        ifvgTop     := bullFvgTop
+        ifvgBot     := bullFvgBot
+        ifvgDir     := -1
+        ifvgBar     := bar_index
+        bullFvgAct  := false
+        newBearIFVG := true
+
+    // Invalidate active iFVG if price closes completely back through it
+    if ifvgDir == 1 and not na(ifvgBot) and close < ifvgBot
+        ifvgDir := 0
+    else if ifvgDir == -1 and not na(ifvgTop) and close > ifvgTop
+        ifvgDir := 0
+
+    // Retest of active iFVG zone
+    if ifvgDir == 1 and not na(ifvgTop) and not na(ifvgBot) and low <= (ifvgTop + srTol * 0.5) and close >= ifvgBot and close > open
+        bullIFVGRetest := true
+    if ifvgDir == -1 and not na(ifvgTop) and not na(ifvgBot) and high >= (ifvgBot - srTol * 0.5) and close <= ifvgTop and close < open
+        bearIFVGRetest := true
+
+// ==========================================
+// 3. NON-REPAINTING STRUCTURE + S/R + iFVG SIGNAL LOGIC
+// ==========================================
 var int    trendDir      = 0
 var string lastEvent     = "INIT"
 var string signalSide    = "BUY"
 var string reasonTxt     = "Bullish Structure"
 var int    barsSinceFlip = 999999
 
-float dispBuf = atr * dispAtrMult
-bool  bullBOS = isClosed and strongBody and not na(lastPH) and (close > (lastPH + dispBuf)) and (close[1] <= (lastPH + dispBuf))
-bool  bearBOS = isClosed and strongBody and not na(lastPL) and (close < (lastPL - dispBuf)) and (close[1] >= (lastPL - dispBuf))
+bool bullBOS = isClosed and strongBody and not na(lastPH) and (close > (lastPH + dispBuf)) and (close[1] <= (lastPH + dispBuf))
+bool bearBOS = isClosed and strongBody and not na(lastPL) and (close < (lastPL - dispBuf)) and (close[1] >= (lastPL - dispBuf))
 
 bool bullCHoCH = bullBOS and trendDir == -1
 bool bearCHoCH = bearBOS and trendDir == 1
 bool canFlip   = barsSinceFlip >= minFlipBars
+
+// Combined S/R, Inverse S/R, and iFVG Triggers (Toggleable)
+bool srBullTrig   = useSRLogic and (bullInvSrFlip or bullInvSrRetest or bullSrBounce)
+bool srBearTrig   = useSRLogic and (bearInvSrFlip or bearInvSrRetest or bearSrReject)
+bool ifvgBullTrig = useIFVGLogic and (newBullIFVG or bullIFVGRetest)
+bool ifvgBearTrig = useIFVGLogic and (newBearIFVG or bearIFVGRetest)
 
 bool newBuySignal  = false
 bool newSellSignal = false
@@ -128,30 +254,56 @@ if isClosed
         trendDir      := 1
         lastEvent     := "CHoCH ▲"
         signalSide    := "BUY"
-        reasonTxt     := "Bullish CHoCH (Confirmed)"
+        reasonTxt     := "Bullish CHoCH" + (ifvgBullTrig ? " + iFVG" : srBullTrig ? " + Inv S/R" : "")
         newBuySignal  := true
         barsSinceFlip := 0
     else if bullBOS and (trendDir == 1 or canFlip)
+        int prevDir   = trendDir
         trendDir      := 1
         lastEvent     := "BOS ▲"
         signalSide    := "BUY"
-        reasonTxt     := "Bullish BOS (Confirmed)"
-        newBuySignal  := (trendDir != 1) or canFlip
+        reasonTxt     := "Bullish BOS" + (ifvgBullTrig ? " + iFVG" : srBullTrig ? " + Inv S/R" : "")
+        newBuySignal  := (prevDir != 1) or canFlip
         if newBuySignal
             barsSinceFlip := 0
     else if bearCHoCH and canFlip
         trendDir      := -1
         lastEvent     := "CHoCH ▼"
         signalSide    := "SELL"
-        reasonTxt     := "Bearish CHoCH (Confirmed)"
+        reasonTxt     := "Bearish CHoCH" + (ifvgBearTrig ? " + iFVG" : srBearTrig ? " + Inv S/R" : "")
         newSellSignal := true
         barsSinceFlip := 0
     else if bearBOS and (trendDir == -1 or canFlip)
+        int prevDir   = trendDir
         trendDir      := -1
         lastEvent     := "BOS ▼"
         signalSide    := "SELL"
-        reasonTxt     := "Bearish BOS (Confirmed)"
-        newSellSignal := (trendDir != -1) or canFlip
+        reasonTxt     := "Bearish BOS" + (ifvgBearTrig ? " + iFVG" : srBearTrig ? " + Inv S/R" : "")
+        newSellSignal := (prevDir != -1) or canFlip
+        if newSellSignal
+            barsSinceFlip := 0
+    else if (ifvgBullTrig or srBullTrig) and (trendDir == 1 or canFlip) and not (ifvgBearTrig or srBearTrig)
+        int prevDir   = trendDir
+        trendDir      := 1
+        lastEvent     := newBullIFVG or bullIFVGRetest ? "iFVG ▲" : (bullInvSrFlip or bullInvSrRetest ? "INV-SUP ▲" : "SUP ▲")
+        signalSide    := "BUY"
+        reasonTxt     := newBullIFVG ? "Bullish iFVG Flip" :
+                         bullIFVGRetest ? "Bullish iFVG Retest" :
+                         bullInvSrFlip ? "Res -> Inv Support Flip" :
+                         bullInvSrRetest ? "Inverse Support Retest" : "Support Bounce Confirmed"
+        newBuySignal  := (prevDir != 1)
+        if newBuySignal
+            barsSinceFlip := 0
+    else if (ifvgBearTrig or srBearTrig) and (trendDir == -1 or canFlip) and not (ifvgBullTrig or srBullTrig)
+        int prevDir   = trendDir
+        trendDir      := -1
+        lastEvent     := newBearIFVG or bearIFVGRetest ? "iFVG ▼" : (bearInvSrFlip or bearInvSrRetest ? "INV-RES ▼" : "RES ▼")
+        signalSide    := "SELL"
+        reasonTxt     := newBearIFVG ? "Bearish iFVG Flip" :
+                         bearIFVGRetest ? "Bearish iFVG Retest" :
+                         bearInvSrFlip ? "Sup -> Inv Resistance Flip" :
+                         bearInvSrRetest ? "Inverse Resistance Reject" : "Resistance Reject Confirmed"
+        newSellSignal := (prevDir != -1)
         if newSellSignal
             barsSinceFlip := 0
 
@@ -171,10 +323,27 @@ if isClosed
     activeDir := trendDir >= 0 ? 1 : -1
 
 // ==========================================
-// 3. CONFIRMED-CLOSE ENTRY, SL, TP1, TP2, TP3
+// 4. CONFIRMED-CLOSE ENTRY, SL, TP1, TP2, TP3 (S/R & iFVG ANCHORED)
 // ==========================================
-float anchorLow  = not na(lastPL) ? lastPL : ta.lowest(low, 20)
-float anchorHigh = not na(lastPH) ? lastPH : ta.highest(high, 20)
+float rawAnchorLow  = not na(lastPL) ? lastPL : ta.lowest(low, 20)
+float rawAnchorHigh = not na(lastPH) ? lastPH : ta.highest(high, 20)
+
+// Anchor SL beneath active Support / Inverse Support / Bullish iFVG (or above Resistance / Inverse Resistance / Bearish iFVG)
+float anchorLow = rawAnchorLow
+if useIFVGLogic and ifvgDir == 1 and not na(ifvgBot) and ifvgBot < close
+    anchorLow := math.min(anchorLow, ifvgBot)
+if useSRLogic and not na(invSupLvl) and invSupLvl < close
+    anchorLow := math.min(anchorLow, invSupLvl)
+if useSRLogic and not na(supLvl) and supLvl < close
+    anchorLow := math.min(anchorLow, supLvl)
+
+float anchorHigh = rawAnchorHigh
+if useIFVGLogic and ifvgDir == -1 and not na(ifvgTop) and ifvgTop > close
+    anchorHigh := math.max(anchorHigh, ifvgTop)
+if useSRLogic and not na(invResLvl) and invResLvl > close
+    anchorHigh := math.max(anchorHigh, invResLvl)
+if useSRLogic and not na(resLvl) and resLvl > close
+    anchorHigh := math.max(anchorHigh, resLvl)
 
 var float entryPx   = na
 var float slPx      = na
@@ -246,8 +415,8 @@ if isClosed and not na(entryPx) and not na(slPx)
 float moveSlToPx = beReached ? trailPx : entryPx
 
 // Targeted Swing Range, Weekly Swing & Confirmed Daily High/Low
-float swingHighPx   = anchorHigh
-float swingLowPx    = anchorLow
+float swingHighPx   = rawAnchorHigh
+float swingLowPx    = rawAnchorLow
 float swingMidPx    = (swingHighPx + swingLowPx) * 0.5
 float targetSwingPx = activeDir == 1 ? swingHighPx : swingLowPx
 
@@ -257,7 +426,7 @@ float targetSwingPx = activeDir == 1 ? swingHighPx : swingLowPx
 float weekTargetPx = activeDir == 1 ? wHighClosed : wLowClosed
 
 // ==========================================
-// 4. CLEAN TERMINAL LINES, RANGE & WK SWING
+// 5. CLEAN TERMINAL LINES, S/R, INVERSE S/R, iFVG, RANGE & WK SWING
 // ==========================================
 var line  lSL    = na
 var line  lEntry = na
@@ -270,6 +439,14 @@ var label lbEntry = na
 var label lbTP1   = na
 var label lbTP2   = na
 var label lbTP3   = na
+
+var line  lSup    = na
+var line  lRes    = na
+var line  lInvSR  = na
+var label lbSup   = na
+var label lbRes   = na
+var label lbInvSR = na
+var box   bIFVG   = na
 
 var line  lRngTop  = na
 var line  lRngBot  = na
@@ -346,6 +523,46 @@ if barstate.islast
         lbTP2   := lb4
         lbTP3   := lb5
 
+// Plot Support, Resistance, Inverse S/R & Inverse FVG Zone
+if barstate.islast
+    line.delete(lSup)
+    line.delete(lRes)
+    line.delete(lInvSR)
+    label.delete(lbSup)
+    label.delete(lbRes)
+    label.delete(lbInvSR)
+    box.delete(bIFVG)
+    lSup    := na
+    lRes    := na
+    lInvSR  := na
+    lbSup   := na
+    lbRes   := na
+    lbInvSR := na
+    bIFVG   := na
+
+    if showSRLevels
+        int srStart = math.max(bar_index - 45, 0)
+        int srEnd   = bar_index + 12
+        if useSRLogic
+            if not na(supLvl)
+                lSup  := line.new(srStart, supLvl, srEnd, supLvl, xloc=xloc.bar_index, color=c_sup_col, width=1, style=line.style_dotted)
+                lbSup := label.new(srStart, supLvl, "SUP " + str.tostring(supLvl, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
+            if not na(resLvl)
+                lRes  := line.new(srStart, resLvl, srEnd, resLvl, xloc=xloc.bar_index, color=c_res_col, width=1, style=line.style_dotted)
+                lbRes := label.new(srStart, resLvl, "RES " + str.tostring(resLvl, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
+            float activeInvPx = invSrDir == 1 ? invSupLvl : invSrDir == -1 ? invResLvl : na
+            if not na(activeInvPx)
+                string invTxt = invSrDir == 1 ? "INV-SUP (FLIP) " : "INV-RES (FLIP) "
+                lInvSR  := line.new(srStart, activeInvPx, srEnd, activeInvPx, xloc=xloc.bar_index, color=c_inv_sr, width=2, style=line.style_dashed)
+                lbInvSR := label.new(srStart, activeInvPx, invTxt + str.tostring(activeInvPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
+
+        if useIFVGLogic and ifvgDir != 0 and not na(ifvgTop) and not na(ifvgBot)
+            int fStart   = not na(ifvgBar) ? math.max(ifvgBar, bar_index - 60) : math.max(bar_index - 20, 0)
+            int fEnd     = bar_index + 12
+            color fCol   = ifvgDir == 1 ? c_ifvg_bull : c_ifvg_bear
+            string fName = ifvgDir == 1 ? "BULL iFVG" : "BEAR iFVG"
+            bIFVG := box.new(fStart, ifvgTop, fEnd, ifvgBot, xloc=xloc.bar_index, bgcolor=color.new(fCol, 82), border_color=color.new(fCol, 20), border_width=1, text=fName, text_color=c_term_txt, text_size=size.tiny)
+
 // Optional Swing Range (OFF by default)
 if barstate.islast
     line.delete(lRngTop)
@@ -383,7 +600,7 @@ plotshape(showHist and newBuySignal, title="Historic BUY", style=shape.triangleu
 plotshape(showHist and newSellSignal, title="Historic SELL", style=shape.triangledown, location=location.abovebar, color=c_sl, size=size.tiny, text="SELL")
 
 // ==========================================
-// 5. CLOSED-CANDLE PO3, LIQ SWEEP & 7-TF ENGINE (FILTERED)
+// 6. CLOSED-CANDLE PO3, LIQ SWEEP & 7-TF ENGINE (FILTERED + S/R + iFVG)
 // ==========================================
 f_pad2(int n) =>
     n < 10 ? "0" + str.tostring(n) : str.tostring(n)
@@ -441,20 +658,30 @@ f_po3_closed(float bodyMin, float expMult) =>
             _dir := 0
     [_po3, _dir]
 
-f_tf_state(float dMult, float bodyMin) =>
-    float _ph  = ta.pivothigh(high, 5, 5)
-    float _pl  = ta.pivotlow(low, 5, 5)
-    float _atr = ta.atr(14)
-    float _buf = _atr * dMult
+f_tf_state(float dMult, float bodyMin, bool useSR, bool useIFVG, float srTolMult, float fvgMult) =>
+    float _ph   = ta.pivothigh(high, 5, 5)
+    float _pl   = ta.pivotlow(low, 5, 5)
+    float _atr  = ta.atr(14)
+    float _buf  = _atr * dMult
+    float _tol  = _atr * srTolMult
     float _bRng = math.max(high - low, syminfo.mintick)
     bool  _goodB = (math.abs(close - open) / _bRng) >= bodyMin
 
-    var float _lastPH = na
-    var float _lastPL = na
-    if barstate.isconfirmed and not na(_ph)
-        _lastPH := _ph
-    if barstate.isconfirmed and not na(_pl)
-        _lastPL := _pl
+    var float _lastPH  = na
+    var float _lastPL  = na
+    var float _sup     = na
+    var float _res     = na
+    var float _invSup  = na
+    var float _invRes  = na
+    var float _bFvgTop = na
+    var float _bFvgBot = na
+    var bool  _bFvgAct = false
+    var float _sFvgTop = na
+    var float _sFvgBot = na
+    var bool  _sFvgAct = false
+    var int   _iFvgDir = 0
+    var float _iFvgTop = na
+    var float _iFvgBot = na
 
     var int    _dir    = 0
     var string _evt    = "RANGE"
@@ -464,10 +691,62 @@ f_tf_state(float dMult, float bodyMin) =>
     var float  _swpTgt = na
 
     if barstate.isconfirmed
+        if not na(_ph)
+            _lastPH := _ph
+            _res    := _ph
+        if not na(_pl)
+            _lastPL := _pl
+            _sup    := _pl
+
+        bool _invSupFlip = not na(_res) and close > (_res + _buf) and close[1] <= (_res + _buf)
+        bool _invResFlip = not na(_sup) and close < (_sup - _buf) and close[1] >= (_sup - _buf)
+        if _invSupFlip
+            _invSup := _res
+            _sup    := _res
+        if _invResFlip
+            _invRes := _sup
+            _res    := _sup
+
+        float _minG = _atr * fvgMult
+        if bar_index >= 2 and low > high[2] and (low - high[2]) >= _minG and close[1] > open[1]
+            _bFvgTop := low
+            _bFvgBot := high[2]
+            _bFvgAct := true
+        if bar_index >= 2 and high < low[2] and (low[2] - high) >= _minG and close[1] < open[1]
+            _sFvgTop := low[2]
+            _sFvgBot := high
+            _sFvgAct := true
+
+        bool _newBullIfvg = false
+        bool _newBearIfvg = false
+        if _sFvgAct and not na(_sFvgTop) and close > _sFvgTop
+            _iFvgTop     := _sFvgTop
+            _iFvgBot     := _sFvgBot
+            _iFvgDir     := 1
+            _sFvgAct     := false
+            _newBullIfvg := true
+        if _bFvgAct and not na(_bFvgBot) and close < _bFvgBot
+            _iFvgTop     := _bFvgTop
+            _iFvgBot     := _bFvgBot
+            _iFvgDir     := -1
+            _bFvgAct     := false
+            _newBearIfvg := true
+
+        if _iFvgDir == 1 and not na(_iFvgBot) and close < _iFvgBot
+            _iFvgDir := 0
+        else if _iFvgDir == -1 and not na(_iFvgTop) and close > _iFvgTop
+            _iFvgDir := 0
+
         bool _bBOS   = _goodB and not na(_lastPH) and (close > (_lastPH + _buf)) and (close[1] <= (_lastPH + _buf))
         bool _sBOS   = _goodB and not na(_lastPL) and (close < (_lastPL - _buf)) and (close[1] >= (_lastPL - _buf))
         bool _bCHoCH = _bBOS and _dir == -1
         bool _sCHoCH = _sBOS and _dir == 1
+
+        bool _srBull = useSR and (_invSupFlip or (not na(_invSup) and low <= _invSup + _tol and close > _invSup and close > open) or (not na(_sup) and low <= _sup + _tol and close > _sup and close > open))
+        bool _srBear = useSR and (_invResFlip or (not na(_invRes) and high >= _invRes - _tol and close < _invRes and close < open) or (not na(_res) and high >= _res - _tol and close < _res and close < open))
+        bool _ifBull = useIFVG and (_newBullIfvg or (_iFvgDir == 1 and not na(_iFvgTop) and low <= _iFvgTop + _tol * 0.5 and close >= _iFvgBot and close > open))
+        bool _ifBear = useIFVG and (_newBearIfvg or (_iFvgDir == -1 and not na(_iFvgBot) and high >= _iFvgBot - _tol * 0.5 and close <= _iFvgTop and close < open))
+
         if _bCHoCH
             _dir := 1
             _evt := "CHoCH ▲"
@@ -480,6 +759,18 @@ f_tf_state(float dMult, float bodyMin) =>
         else if _sBOS
             _dir := -1
             _evt := "BOS ▼"
+        else if _ifBull and not _ifBear
+            _dir := 1
+            _evt := "iFVG ▲"
+        else if _ifBear and not _ifBull
+            _dir := -1
+            _evt := "iFVG ▼"
+        else if _srBull and not _srBear
+            _dir := 1
+            _evt := _invSupFlip ? "INV-SUP ▲" : "SUP ▲"
+        else if _srBear and not _srBull
+            _dir := -1
+            _evt := _invResFlip ? "INV-RES ▼" : "RES ▼"
 
         float _refHi = not na(_lastPH) ? _lastPH : ta.highest(high[1], 4)
         float _refLo = not na(_lastPL) ? _lastPL : ta.lowest(low[1], 4)
@@ -618,13 +909,13 @@ f_dist_trade_tf(int pLen, int aLen, float slBuf, float t1M, float t2M, float t3M
     float _mvSl = _be ? _trPx : _ent
     [_ent, _sl, _tp1, _tp2, _tp3, _ret, _mvSl, _be ? 1.0 : 0.0, _trPx, _dir]
 
-[d5,   e5,   c5,   lq5,   lqd5,   hpd5,   st5,   tc5]   = request.security(syminfo.tickerid, "5",   f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d15,  e15,  c15,  lq15,  lqd15,  hpd15,  st15,  tc15]  = request.security(syminfo.tickerid, "15",  f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d30,  e30,  c30,  lq30,  lqd30,  hpd30,  st30,  tc30]  = request.security(syminfo.tickerid, "30",  f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d60,  e60,  c60,  lq60,  lqd60,  hpd60,  st60,  tc60]  = request.security(syminfo.tickerid, "60",  f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d240, e240, c240, lq240, lqd240, hpd240, st240, tc240] = request.security(syminfo.tickerid, "240", f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d1D,  e1D,  c1D,  lq1D,  lqd1D,  hpd1D,  st1D,  tc1D]  = request.security(syminfo.tickerid, "1D",  f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
-[d1W,  e1W,  c1W,  lq1W,  lqd1W,  hpd1W,  st1W,  tc1W]  = request.security(syminfo.tickerid, "1W",  f_tf_state(dispAtrMult, minBodyRatio), lookahead=barmerge.lookahead_off)
+[d5,   e5,   c5,   lq5,   lqd5,   hpd5,   st5,   tc5]   = request.security(syminfo.tickerid, "5",   f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d15,  e15,  c15,  lq15,  lqd15,  hpd15,  st15,  tc15]  = request.security(syminfo.tickerid, "15",  f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d30,  e30,  c30,  lq30,  lqd30,  hpd30,  st30,  tc30]  = request.security(syminfo.tickerid, "30",  f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d60,  e60,  c60,  lq60,  lqd60,  hpd60,  st60,  tc60]  = request.security(syminfo.tickerid, "60",  f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d240, e240, c240, lq240, lqd240, hpd240, st240, tc240] = request.security(syminfo.tickerid, "240", f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d1D,  e1D,  c1D,  lq1D,  lqd1D,  hpd1D,  st1D,  tc1D]  = request.security(syminfo.tickerid, "1D",  f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
+[d1W,  e1W,  c1W,  lq1W,  lqd1W,  hpd1W,  st1W,  tc1W]  = request.security(syminfo.tickerid, "1W",  f_tf_state(dispAtrMult, minBodyRatio, useSRLogic, useIFVGLogic, srZoneAtr, fvgMinAtr), lookahead=barmerge.lookahead_off)
 
 [po3_5,   po3_d5]   = request.security(syminfo.tickerid, "5",   f_po3_closed(minBodyRatio, po3ExpMult), lookahead=barmerge.lookahead_off)
 [po3_15,  po3_d15]  = request.security(syminfo.tickerid, "15",  f_po3_closed(minBodyRatio, po3ExpMult), lookahead=barmerge.lookahead_off)
@@ -763,7 +1054,7 @@ if barstate.islast
         lbdRet := label.new(dx1, distRetPx, pfx + "RET " + str.tostring(distRetPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
 
 // ==========================================
-// 6. TP HIT PROBABILITY, TF RANKING & CONFLUENCE ENGINE
+// 7. TP HIT PROBABILITY, TF RANKING & CONFLUENCE ENGINE
 // ==========================================
 f_clamp(float val, float lo, float hi) =>
     math.max(lo, math.min(hi, val))
@@ -772,14 +1063,16 @@ int alignedCount = (d5 == activeDir ? 1 : 0) + (d15 == activeDir ? 1 : 0) + (d30
                    (d60 == activeDir ? 1 : 0) + (d240 == activeDir ? 1 : 0) + (d1D == activeDir ? 1 : 0) + (d1W == activeDir ? 1 : 0)
 float mtfRatio = alignedCount / 7.0
 
-bool po3Match = (po3_d30 == activeDir) or (po3_d60 == activeDir) or (po3_d240 == activeDir)
-bool h4Match  = (d240 == activeDir)
+bool po3Match  = (po3_d30 == activeDir) or (po3_d60 == activeDir) or (po3_d240 == activeDir)
+bool h4Match   = (d240 == activeDir)
+bool srConf    = useSRLogic and ((activeDir == 1 and (invSrDir == 1 or (not na(supLvl) and close > supLvl))) or (activeDir == -1 and (invSrDir == -1 or (not na(resLvl) and close < resLvl))))
+bool ifvgConf  = useIFVGLogic and (ifvgDir == activeDir)
 
 float baseProb1 = 100.0 / (1.0 + tp1Mult * 0.72)
 float baseProb2 = 100.0 / (1.0 + tp2Mult * 0.85)
 float baseProb3 = 100.0 / (1.0 + tp3Mult * 1.05)
 
-float confAdj   = (mtfRatio - 0.5) * 28.0 + (h4Match ? 6.0 : -4.0) + (po3Match ? 7.0 : 0.0)
+float confAdj   = (mtfRatio - 0.5) * 28.0 + (h4Match ? 6.0 : -4.0) + (po3Match ? 7.0 : 0.0) + (srConf ? 4.0 : 0.0) + (ifvgConf ? 5.0 : 0.0)
 float progR     = (not na(entryPx) and not na(initRisk) and initRisk > 0) ? ((activeDir == 1 ? close - entryPx : entryPx - close) / initRisk) : 0.0
 float progAdj   = f_clamp(progR * 12.0, -15.0, 22.0)
 
@@ -810,15 +1103,22 @@ string bestTp1Tf  = tp1Prob240 >= tp1Prob60 and tp1Prob240 >= tp1Prob30 and tp1P
                    tp1Prob30 >= tp1Prob5 ? "M30" : "M5"
 int    bestTp1Pct = bestTp1Tf == "H4" ? tp1Prob240 : bestTp1Tf == "1H" ? tp1Prob60 : bestTp1Tf == "M30" ? tp1Prob30 : tp1Prob5
 
-// Best execution timeframe & best entry selection
-string bestExecTf = hasDist ? distTfName : bestTp1Tf
+// Best execution timeframe & best entry selection (incorporates iFVG & Inverse S/R retest)
+float ifvgMidPx  = (useIFVGLogic and ifvgDir == activeDir and not na(ifvgTop) and not na(ifvgBot)) ? (ifvgTop + ifvgBot) * 0.5 : na
+float invSrRetPx = (useSRLogic and invSrDir == activeDir) ? (activeDir == 1 ? invSupLvl : invResLvl) : na
+
+string bestExecTf  = hasDist ? distTfName : bestTp1Tf
 float  bestEntryPx = hasDist and not na(distRetPx) ? distRetPx :
+                     not na(ifvgMidPx) ? ifvgMidPx :
+                     not na(invSrRetPx) ? invSrRetPx :
                      bestExecTf == "H4" and not na(dtRet_240) ? dtRet_240 :
                      bestExecTf == "1H" and not na(dtRet_60)  ? dtRet_60  :
                      bestExecTf == "M30" and not na(dtRet_30) ? dtRet_30  : entryPx
-string bestEntryType = hasDist ? (retestStateTxt == "AT RETEST" ? "RET @ " : "SWP/RET @ ") : "SIG ENT @ "
+string bestEntryType = hasDist ? (retestStateTxt == "AT RETEST" ? "RET @ " : "SWP/RET @ ") :
+                       not na(ifvgMidPx) ? "iFVG @ " :
+                       not na(invSrRetPx) ? "INV-SR @ " : "SIG ENT @ "
 
-float zoneCenterPx = hasDist and not na(distRetPx) ? distRetPx : entryPx
+float zoneCenterPx = hasDist and not na(distRetPx) ? distRetPx : not na(ifvgMidPx) ? ifvgMidPx : not na(invSrRetPx) ? invSrRetPx : entryPx
 int   zoneDir      = hasDist ? distDir : activeDir
 
 // Rolling Volume Profile (POC, VAH, VAL) Calculation
@@ -920,7 +1220,8 @@ if barstate.islast
         int zx1 = math.max(bar_index - 24, 0)
         int zx2 = bar_index + 12
         color zCol = zoneDir == 1 ? #15803d : #b91c1c
-        bZone := box.new(zx1, zoneCenterPx + zoneTol, zx2, zoneCenterPx - zoneTol, xloc=xloc.bar_index, bgcolor=color.new(zCol, 80), border_color=color.new(zCol, 25), border_width=1, text=hasDist ? (distTfName + " RETEST ZONE") : "SIG ENTRY ZONE", text_color=c_term_txt, text_size=size.tiny)
+        string zLbl = hasDist ? (distTfName + " RETEST ZONE") : not na(ifvgMidPx) ? "iFVG ENTRY ZONE" : not na(invSrRetPx) ? "INV-S/R RETEST ZONE" : "SIG ENTRY ZONE"
+        bZone := box.new(zx1, zoneCenterPx + zoneTol, zx2, zoneCenterPx - zoneTol, xloc=xloc.bar_index, bgcolor=color.new(zCol, 80), border_color=color.new(zCol, 25), border_width=1, text=zLbl, text_color=c_term_txt, text_size=size.tiny)
 
     if showVolProfile and not na(vpPocPx) and not na(vpVahPx) and not na(vpValPx)
         int vx1 = math.max(bar_index - vpLookback + 1, 0)
@@ -939,11 +1240,12 @@ int bestTfTp3 = int(math.round(f_clamp(bestTfTp1 * (tp1Mult / tp3Mult) * 0.78, 3
 
 string tp1CompTxt = "TOP TP1: " + bestTp1Tf + " (" + str.tostring(bestTp1Pct) + "%) | M5:" + str.tostring(tp1Prob5) + "% M30:" + str.tostring(tp1Prob30) + "% 1H:" + str.tostring(tp1Prob60) + "% H4:" + str.tostring(tp1Prob240) + "%"
 
-string po3Summary  = hasDist ? " + " + distTfName + " Dist Active" : po3Match ? " + PO3 Momentum" : ""
-string fullReason  = reasonTxt + " | " + str.tostring(alignedCount) + "/7 TFs Aligned" + po3Summary
+string po3Summary  = hasDist ? " + " + distTfName + " Dist" : po3Match ? " + PO3" : ""
+string srSummary   = (ifvgConf ? " + iFVG" : "") + (srConf ? (invSrDir == activeDir ? " + Inv-S/R" : " + S/R") : "")
+string fullReason  = reasonTxt + " | " + str.tostring(alignedCount) + "/7 TFs" + po3Summary + srSummary
 
 // ==========================================
-// 7. EQUAL-LENGTH SWAPPED RIGHT-SIDE HUDS
+// 8. EQUAL-LENGTH SWAPPED RIGHT-SIDE HUDS (ALL EXISTING INFO PRESERVED)
 // ==========================================
 f_txt_sz(string s) =>
     s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
@@ -1107,9 +1409,9 @@ if showDash and barstate.islast
     table.cell(tfHud, 1, 15, dLvlsTxt + "  •  " + dMgmtTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
     // --------------------------------------
-    // BOTTOM RIGHT: RESTRUCTURED ACTIVE TRADE SETUP & TARGET (4 Cols x 10 Rows)
+    // BOTTOM RIGHT: ACTIVE TRADE SETUP & TARGET (4 Cols x 11 Rows)
     // --------------------------------------
-    setupHud := table.new(position.bottom_right, 4, 10, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
+    setupHud := table.new(position.bottom_right, 4, 11, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
 
     table.merge_cells(setupHud, 0, 0, 3, 0)
     table.cell(setupHud, 0, 0, sharedBanner, bgcolor=c_term_sec, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
@@ -1155,3 +1457,17 @@ if showDash and barstate.islast
     table.cell(setupHud, 0, 9, "TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(setupHud, 1, 9, 3, 9)
     table.cell(setupHud, 1, 9, swingTgtSummary, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+    // Row 10: S/R, Inverse S/R & iFVG Status
+    string supStr  = not na(supLvl) ? str.tostring(supLvl, format.mintick) : "—"
+    string resStr  = not na(resLvl) ? str.tostring(resLvl, format.mintick) : "—"
+    string invStr  = invSrDir == 1 and not na(invSupLvl) ? "INV-SUP:" + str.tostring(invSupLvl, format.mintick) :
+                     invSrDir == -1 and not na(invResLvl) ? "INV-RES:" + str.tostring(invResLvl, format.mintick) : "INV:NONE"
+    string ifvgStr = not useIFVGLogic ? "iFVG:OFF" :
+                     ifvgDir == 1 and not na(ifvgTop) ? "BULL iFVG:" + str.tostring(ifvgBot, format.mintick) + "-" + str.tostring(ifvgTop, format.mintick) :
+                     ifvgDir == -1 and not na(ifvgTop) ? "BEAR iFVG:" + str.tostring(ifvgBot, format.mintick) + "-" + str.tostring(ifvgTop, format.mintick) : "iFVG:NONE"
+    string srHudTxt = (useSRLogic ? "SUP:" + supStr + " | RES:" + resStr + " | " + invStr : "S/R:OFF") + "  •  " + ifvgStr
+
+    table.cell(setupHud, 0, 10, "S/R iFVG", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(setupHud, 1, 10, 3, 10)
+    table.cell(setupHud, 1, 10, srHudTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
