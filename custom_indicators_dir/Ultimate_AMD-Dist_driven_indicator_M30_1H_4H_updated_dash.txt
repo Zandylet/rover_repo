@@ -1,5 +1,5 @@
 //@version=5
-indicator("TERMINAL SMC HUD // Swapped Split Edition", overlay=true, max_labels_count=220, max_lines_count=85)
+indicator("TERMINAL SMC HUD // Swapped Split Edition", overlay=true, max_labels_count=220, max_lines_count=85, max_boxes_count=20)
 
 // ==========================================
 // 1. INPUTS
@@ -26,6 +26,11 @@ alignM5toH4      = input.bool(true, "Align M5 with H4", group=grp_mgmt)
 showSignalLevels = input.bool(true, "Show Signal Entry, SL & TPs", group=grp_mgmt)
 showDistLevels   = input.bool(true, "Show Dist Entry, SL & TPs", group=grp_mgmt)
 showDistPlot     = input.bool(true, "Show Dist TF Levels & Retest on Chart", group=grp_mgmt)
+showEntryZone    = input.bool(true, "Show Entry / Retest Zone on Chart", group=grp_mgmt)
+highlightSigEnt  = input.bool(false, "Toggle Highlight / Line on SIG ENT", group=grp_mgmt)
+showVolProfile   = input.bool(false, "Show Volume Profile (POC / VAH / VAL)", group=grp_mgmt)
+vpLookback       = input.int(120, "Volume Profile Lookback Bars", minval=20, maxval=400, step=10, group=grp_mgmt)
+vpBins           = input.int(24, "Volume Profile Price Bins", minval=10, maxval=60, step=2, group=grp_mgmt)
 showRange        = input.bool(false, "Show Swing Range", group=grp_mgmt)
 showWkSwing      = input.bool(false, "Show Weekly Swing", group=grp_mgmt)
 showDailyTarget  = input.bool(false, "Show Daily Bias Target Line", group=grp_mgmt)
@@ -75,6 +80,9 @@ c_move_sl   = #b45309
 c_wk_swing  = #0369a1
 c_d1_tgt    = #7c3aed
 c_rng_line  = #4b5563
+c_sig_hi    = #f59e0b
+c_vp_poc    = #ea580c
+c_vp_va     = #0284c7
 
 // ==========================================
 // 2. NON-REPAINTING STRUCTURE & SIGNAL LOGIC (CONFIRMED CLOSE + NOISE FILTERS)
@@ -276,6 +284,18 @@ var label lbWkLo = na
 
 var line  lD1Tgt  = na
 var label lbD1Tgt = na
+
+var line  lSigHi  = na
+var label lbSigHi = na
+var box   bZone   = na
+
+var line  lVpPoc  = na
+var line  lVpVah  = na
+var line  lVpVal  = na
+var label lbVpPoc = na
+var label lbVpVah = na
+var label lbVpVal = na
+var box   bVpVa   = na
 
 f_draw_level(line ln, label lb, float priceVal, string titleTxt, color col) =>
     int xStart = math.max(bar_index - 28, 0)
@@ -798,6 +818,121 @@ float  bestEntryPx = hasDist and not na(distRetPx) ? distRetPx :
                      bestExecTf == "M30" and not na(dtRet_30) ? dtRet_30  : entryPx
 string bestEntryType = hasDist ? (retestStateTxt == "AT RETEST" ? "RET @ " : "SWP/RET @ ") : "SIG ENT @ "
 
+float zoneCenterPx = hasDist and not na(distRetPx) ? distRetPx : entryPx
+int   zoneDir      = hasDist ? distDir : activeDir
+
+// Rolling Volume Profile (POC, VAH, VAL) Calculation
+float vpHi = ta.highest(high, vpLookback)
+float vpLo = ta.lowest(low, vpLookback)
+float vpSpan = math.max(vpHi - vpLo, syminfo.mintick * vpBins)
+float binStep = vpSpan / vpBins
+float barVol = nz(volume) > 0 ? volume : 1.0
+
+var float vpPocPx = na
+var float vpVahPx = na
+var float vpValPx = na
+
+if barstate.islast and showVolProfile
+    float[] binVols = array.new_float(vpBins, 0.0)
+    int lbStart = math.max(bar_index - vpLookback + 1, 0)
+    int barsBack = bar_index - lbStart
+
+    for b = 0 to barsBack
+        float bHi = high[b]
+        float bLo = low[b]
+        float bV  = barVol[b]
+        float bRngV = math.max(bHi - bLo, syminfo.mintick)
+        for k = 0 to vpBins - 1
+            float binBot = vpLo + k * binStep
+            float binTop = k == vpBins - 1 ? vpHi : (vpLo + (k + 1) * binStep)
+            float ovHi = math.min(bHi, binTop)
+            float ovLo = math.max(bLo, binBot)
+            float ov   = math.max(0.0, ovHi - ovLo)
+            float share = ov > 0 ? (ov / bRngV) : ((bHi >= binBot and bLo <= binTop) ? (1.0 / vpBins) : 0.0)
+            if share > 0
+                array.set(binVols, k, array.get(binVols, k) + bV * share)
+
+    float totVol = 0.0
+    int pocIdx = 0
+    float maxVol = -1.0
+    for k = 0 to vpBins - 1
+        float kv = array.get(binVols, k)
+        totVol += kv
+        if kv > maxVol
+            maxVol := kv
+            pocIdx := k
+
+    vpPocPx := vpLo + (pocIdx + 0.5) * binStep
+
+    float vaTarget = totVol * 0.70
+    float vaVol = array.get(binVols, pocIdx)
+    int vaLoIdx = pocIdx
+    int vaHiIdx = pocIdx
+
+    while vaVol < vaTarget and (vaLoIdx > 0 or vaHiIdx < vpBins - 1)
+        float upVol = vaHiIdx < vpBins - 1 ? array.get(binVols, vaHiIdx + 1) : -1.0
+        float dnVol = vaLoIdx > 0 ? array.get(binVols, vaLoIdx - 1) : -1.0
+        if upVol >= dnVol and vaHiIdx < vpBins - 1
+            vaHiIdx += 1
+            vaVol += array.get(binVols, vaHiIdx)
+        else if vaLoIdx > 0
+            vaLoIdx -= 1
+            vaVol += array.get(binVols, vaLoIdx)
+        else if vaHiIdx < vpBins - 1
+            vaHiIdx += 1
+            vaVol += array.get(binVols, vaHiIdx)
+        else
+            break
+
+    vpVahPx := vpLo + (vaHiIdx + 1) * binStep
+    vpValPx := vpLo + vaLoIdx * binStep
+
+if barstate.islast
+    line.delete(lSigHi)
+    label.delete(lbSigHi)
+    box.delete(bZone)
+    lSigHi  := na
+    lbSigHi := na
+    bZone   := na
+
+    line.delete(lVpPoc)
+    line.delete(lVpVah)
+    line.delete(lVpVal)
+    label.delete(lbVpPoc)
+    label.delete(lbVpVah)
+    label.delete(lbVpVal)
+    box.delete(bVpVa)
+    lVpPoc  := na
+    lVpVah  := na
+    lVpVal  := na
+    lbVpPoc := na
+    lbVpVah := na
+    lbVpVal := na
+    bVpVa   := na
+
+    if highlightSigEnt and not na(entryPx)
+        int z1 = math.max(bar_index - 50, 0)
+        int z2 = bar_index + 16
+        lSigHi  := line.new(z1, entryPx, z2, entryPx, xloc=xloc.bar_index, color=c_sig_hi, width=3, style=line.style_solid)
+        lbSigHi := label.new(z2, entryPx, "SIG ENT [ACTIVE]  " + str.tostring(entryPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_left, color=c_sig_hi, textcolor=#000000, size=size.small)
+
+    if showEntryZone and not na(zoneCenterPx)
+        int zx1 = math.max(bar_index - 24, 0)
+        int zx2 = bar_index + 12
+        color zCol = zoneDir == 1 ? #15803d : #b91c1c
+        bZone := box.new(zx1, zoneCenterPx + zoneTol, zx2, zoneCenterPx - zoneTol, xloc=xloc.bar_index, bgcolor=color.new(zCol, 80), border_color=color.new(zCol, 25), border_width=1, text=hasDist ? (distTfName + " RETEST ZONE") : "SIG ENTRY ZONE", text_color=c_term_txt, text_size=size.tiny)
+
+    if showVolProfile and not na(vpPocPx) and not na(vpVahPx) and not na(vpValPx)
+        int vx1 = math.max(bar_index - vpLookback + 1, 0)
+        int vx2 = bar_index + 12
+        bVpVa   := box.new(vx1, vpVahPx, vx2, vpValPx, xloc=xloc.bar_index, bgcolor=color.new(c_vp_va, 88), border_color=color.new(c_vp_va, 40), border_width=1)
+        lVpVah  := line.new(vx1, vpVahPx, vx2, vpVahPx, xloc=xloc.bar_index, color=c_vp_va, width=1, style=line.style_dashed)
+        lVpVal  := line.new(vx1, vpValPx, vx2, vpValPx, xloc=xloc.bar_index, color=c_vp_va, width=1, style=line.style_dashed)
+        lVpPoc  := line.new(vx1, vpPocPx, vx2, vpPocPx, xloc=xloc.bar_index, color=c_vp_poc, width=2, style=line.style_solid)
+        lbVpVah := label.new(vx1, vpVahPx, "VAH " + str.tostring(vpVahPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
+        lbVpVal := label.new(vx1, vpValPx, "VAL " + str.tostring(vpValPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
+        lbVpPoc := label.new(vx2, vpPocPx, "POC  " + str.tostring(vpPocPx, format.mintick), xloc=xloc.bar_index, style=label.style_label_left, color=c_vp_poc, textcolor=#ffffff, size=size.small)
+
 int bestTfTp1 = bestExecTf == "H4" ? tp1Prob240 : bestExecTf == "1H" ? tp1Prob60 : bestExecTf == "M30" ? tp1Prob30 : tp1Prob5
 int bestTfTp2 = int(math.round(f_clamp(bestTfTp1 * (tp1Mult / tp2Mult) * 0.88, 6.0, bestTfTp1 - 4)))
 int bestTfTp3 = int(math.round(f_clamp(bestTfTp1 * (tp1Mult / tp3Mult) * 0.78, 3.0, bestTfTp2 - 4)))
@@ -984,11 +1119,11 @@ if showDash and barstate.islast
 
     table.cell(setupHud, 0, 2, (activeDir == 1 ? "▲ " : "▼ ") + signalSide, bgcolor=activeDir == 1 ? color.new(#15803d, isDarkTheme ? 20 : 58) : color.new(#b91c1c, isDarkTheme ? 20 : 58), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 1, 2, "BEST TF: " + bestExecTf, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(setupHud, 2, 2, bestEntryType + str.tostring(bestEntryPx, format.mintick), bgcolor=c_term_row, text_color=c_lvl_ent, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 2, 2, (highlightSigEnt ? "★ " : "") + bestEntryType + str.tostring(bestEntryPx, format.mintick), bgcolor=highlightSigEnt ? color.new(c_sig_hi, isDarkTheme ? 25 : 45) : c_term_row, text_color=highlightSigEnt ? #000000 : c_lvl_ent, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 3, 2, bestExecTf + " TP1: " + str.tostring(bestTfTp1) + "%", bgcolor=f_prob_col(bestTfTp1), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
 
     table.cell(setupHud, 0, 3, "LEVELS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.cell(setupHud, 1, 3, "ENT: " + str.tostring(entryPx, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_ent, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 1, 3, "ENT: " + str.tostring(entryPx, format.mintick), bgcolor=highlightSigEnt ? color.new(c_sig_hi, isDarkTheme ? 25 : 45) : c_term_bg, text_color=highlightSigEnt ? #000000 : c_lvl_ent, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 2, 3, "SL: " + str.tostring(slPx, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_sl, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 3, 3, "TP1: " + str.tostring(tp1Px, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_tp1, text_size=ts, text_halign=text.align_center)
 
