@@ -1,5 +1,5 @@
 //@version=5
-indicator("TERMINAL SMC HUD // Equal Split Edition", overlay=true, max_labels_count=220, max_lines_count=85)
+indicator("TERMINAL SMC HUD // Swapped Split Edition", overlay=true, max_labels_count=220, max_lines_count=85)
 
 // ==========================================
 // 1. INPUTS
@@ -648,7 +648,7 @@ string po3Summary  = hasDist ? " + " + distTfName + " Dist Active" : po3Match ? 
 string fullReason  = reasonTxt + " | " + str.tostring(alignedCount) + "/7 TFs Aligned" + po3Summary
 
 // ==========================================
-// 7. EQUAL-LENGTH SPLIT RIGHT-SIDE HUDS
+// 7. EQUAL-LENGTH SWAPPED RIGHT-SIDE HUDS
 // ==========================================
 f_txt_sz(string s) =>
     s == "Tiny" ? size.tiny : s == "Normal" ? size.normal : size.small
@@ -680,12 +680,12 @@ string m5RetestTxt = alignM5toH4 and not m5AlignedToH4 ? "WAIT — M5 Not Aligne
      m5RetestExpected ? "READY — H4 Aligned, Retest @ " + str.tostring(entryPx, format.mintick) :
      "ACTIVE — H4 Aligned, Price At Entry"
 
-var table topHud = na
-var table botHud = na
+var table tfHud    = na
+var table setupHud = na
 
 if showDash and barstate.islast
-    table.delete(topHud)
-    table.delete(botHud)
+    table.delete(tfHud)
+    table.delete(setupHud)
 
     ts = f_txt_sz(dashSize)
     tsHdr = size.tiny
@@ -701,60 +701,20 @@ if showDash and barstate.islast
          "Awaiting Closed-Candle Distribution Expansion"
 
     // --------------------------------------
-    // TOP RIGHT: ACTIVE TRADE SETUP & TARGET
+    // TOP RIGHT: TIMEFRAMES & STRUCTURE INFO
     // --------------------------------------
-    topHud := table.new(position.top_right, 4, 8, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
+    tfHud := table.new(position.top_right, 4, 16, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
 
-    table.merge_cells(topHud, 0, 0, 3, 0)
-    table.cell(topHud, 0, 0, sharedBanner, bgcolor=c_term_sec, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(tfHud, 0, 0, 3, 0)
+    table.cell(tfHud, 0, 0, sharedBanner, bgcolor=c_term_sec, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    table.merge_cells(topHud, 0, 1, 3, 1)
-    table.cell(topHud, 0, 1, "ACTIVE TRADE SETUP & TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_left)
+    table.merge_cells(tfHud, 0, 1, 3, 1)
+    table.cell(tfHud, 0, 1, "TIMEFRAMES & STRUCTURE INFO", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_left)
 
-    table.cell(topHud, 0, 2, (activeDir == 1 ? "▲ " : "▼ ") + signalSide, bgcolor=activeDir == 1 ? color.new(#15803d, isDarkTheme ? 20 : 58) : color.new(#b91c1c, isDarkTheme ? 20 : 58), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(topHud, 1, 2, "ENT: " + str.tostring(entryPx, format.mintick), bgcolor=c_term_row, text_color=c_lvl_ent, text_size=ts, text_halign=text.align_center)
-    table.cell(topHud, 2, 2, "SL: " + str.tostring(slPx, format.mintick), bgcolor=c_term_row, text_color=c_lvl_sl, text_size=ts, text_halign=text.align_center)
-    table.cell(topHud, 3, 2, "TP1: " + str.tostring(tp1Px, format.mintick), bgcolor=c_term_row, text_color=c_lvl_tp1, text_size=ts, text_halign=text.align_center)
-
-    table.cell(topHud, 0, 3, "TARGETS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.cell(topHud, 1, 3, "TP2 (" + str.tostring(tp2Mult) + "R): " + str.tostring(tp2Px, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_tp2, text_size=ts, text_halign=text.align_center)
-    table.merge_cells(topHud, 2, 3, 3, 3)
-    table.cell(topHud, 2, 3, "TP3 (" + str.tostring(tp3Mult) + "R): " + str.tostring(tp3Px, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_tp3, text_size=ts, text_halign=text.align_center)
-
-    table.cell(topHud, 0, 4, "TP ODDS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.cell(topHud, 1, 4, "TP1: " + str.tostring(probTP1) + "%", bgcolor=f_prob_col(probTP1), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(topHud, 2, 4, "TP2: " + str.tostring(probTP2) + "%", bgcolor=f_prob_col(probTP2), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(topHud, 3, 4, "TP3: " + str.tostring(probTP3) + "%", bgcolor=f_prob_col(probTP3), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-
-    table.cell(topHud, 0, 5, "REASON", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(topHud, 1, 5, 3, 5)
-    table.cell(topHud, 1, 5, fullReason, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
-
-    string moveSlLabel = beReached ? "TRAIL SL (" + trailMode + "): " : "BE TRIGGER (" + str.tostring(beTriggerR) + "R): "
-    table.cell(topHud, 0, 6, "SL MGMT", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(topHud, 1, 6, 3, 6)
-    table.cell(topHud, 1, 6, moveSlLabel + str.tostring(moveSlToPx, format.mintick), bgcolor=beReached ? color.new(#b45309, isDarkTheme ? 35 : 60) : c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
-
-    string swingTgtSummary = "SWING TGT: " + str.tostring(targetSwingPx, format.mintick) + "  |  WK TGT: " + str.tostring(weekTargetPx, format.mintick)
-    table.cell(topHud, 0, 7, "TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(topHud, 1, 7, 3, 7)
-    table.cell(topHud, 1, 7, swingTgtSummary, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
-
-    // --------------------------------------
-    // BOTTOM RIGHT: TIMEFRAMES & ITS INFO
-    // --------------------------------------
-    botHud := table.new(position.bottom_right, 4, 16, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
-
-    table.merge_cells(botHud, 0, 0, 3, 0)
-    table.cell(botHud, 0, 0, sharedBanner, bgcolor=c_term_sec, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
-
-    table.merge_cells(botHud, 0, 1, 3, 1)
-    table.cell(botHud, 0, 1, "TIMEFRAMES & STRUCTURE INFO", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_left)
-
-    table.cell(botHud, 0, 2, "TF", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
-    table.cell(botHud, 1, 2, "BIAS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
-    table.cell(botHud, 2, 2, "STRUCTURE", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
-    table.cell(botHud, 3, 2, "ACTION", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
+    table.cell(tfHud, 0, 2, "TF", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
+    table.cell(tfHud, 1, 2, "BIAS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
+    table.cell(tfHud, 2, 2, "STRUCTURE", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
+    table.cell(tfHud, 3, 2, "ACTION", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_center)
 
     tfs  = array.from("M5", "M15", "M30", "H1", "H4", "D1", "W1")
     dirs = array.from(d5, d15, d30, d60, d240, d1D, d1W)
@@ -770,31 +730,31 @@ if showDash and barstate.islast
         color actCol = actTxt == "BUY" ? (isDarkTheme ? #4ade80 : #14532d) :
              actTxt == "SELL" ? (isDarkTheme ? #f87171 : #7f1d1d) : c_term_mut
 
-        table.cell(botHud, 0, r, array.get(tfs, i), bgcolor=rowBg, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-        table.cell(botHud, 1, r, f_bias_txt(dv), bgcolor=f_bias_col(dv), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-        table.cell(botHud, 2, r, array.get(evts, i), bgcolor=rowBg, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-        table.cell(botHud, 3, r, actTxt, bgcolor=rowBg, text_color=actCol, text_size=ts, text_halign=text.align_center)
+        table.cell(tfHud, 0, r, array.get(tfs, i), bgcolor=rowBg, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+        table.cell(tfHud, 1, r, f_bias_txt(dv), bgcolor=f_bias_col(dv), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+        table.cell(tfHud, 2, r, array.get(evts, i), bgcolor=rowBg, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+        table.cell(tfHud, 3, r, actTxt, bgcolor=rowBg, text_color=actCol, text_size=ts, text_halign=text.align_center)
 
     // Rows 10-12: Swings & PO3
     string rngTxt = str.tostring(swingLowPx, format.mintick) + " – " + str.tostring(swingHighPx, format.mintick) + "  |  TGT: " + str.tostring(targetSwingPx, format.mintick)
-    table.cell(botHud, 0, 10, "SWING", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(botHud, 1, 10, 3, 10)
-    table.cell(botHud, 1, 10, rngTxt, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 0, 10, "SWING", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(tfHud, 1, 10, 3, 10)
+    table.cell(tfHud, 1, 10, rngTxt, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
     string wkTxt = str.tostring(wLowClosed, format.mintick) + " – " + str.tostring(wHighClosed, format.mintick) + "  |  W-TGT: " + str.tostring(weekTargetPx, format.mintick)
-    table.cell(botHud, 0, 11, "WK SWG", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(botHud, 1, 11, 3, 11)
-    table.cell(botHud, 1, 11, wkTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 0, 11, "WK SWG", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(tfHud, 1, 11, 3, 11)
+    table.cell(tfHud, 1, 11, wkTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    table.cell(botHud, 0, 12, "PO3", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.cell(botHud, 1, 12, "M30: " + po3_30, bgcolor=f_po3_col(po3_30, po3_d30), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(botHud, 2, 12, "H1: " + po3_60, bgcolor=f_po3_col(po3_60, po3_d60), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.cell(botHud, 3, 12, "H4: " + po3_240, bgcolor=f_po3_col(po3_240, po3_d240), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(tfHud, 0, 12, "PO3", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 1, 12, "M30: " + po3_30, bgcolor=f_po3_col(po3_30, po3_d30), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(tfHud, 2, 12, "H1: " + po3_60, bgcolor=f_po3_col(po3_60, po3_d60), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(tfHud, 3, 12, "H4: " + po3_240, bgcolor=f_po3_col(po3_240, po3_d240), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
 
     // Rows 13-15: Retest & Distribution TF Info
-    table.cell(botHud, 0, 13, "M5 RET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(botHud, 1, 13, 3, 13)
-    table.cell(botHud, 1, 13, m5RetestTxt, bgcolor=m5RetestExpected ? color.new(#b45309, isDarkTheme ? 35 : 60) : c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 0, 13, "M5 RET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(tfHud, 1, 13, 3, 13)
+    table.cell(tfHud, 1, 13, m5RetestTxt, bgcolor=m5RetestExpected ? color.new(#b45309, isDarkTheme ? 35 : 60) : c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
     string distSideTxt = distDir == 1 ? "BULL" : distDir == -1 ? "BEAR" : "NONE"
     string distTfCell  = hasDist ? distTfName + " (" + distSideTxt + ")" : "NONE"
@@ -802,11 +762,51 @@ if showDash and barstate.islast
     color  distBgCol   = not hasDist ? c_term_bg :
          m5AlignedDist ? (distDir == 1 ? color.new(#15803d, isDarkTheme ? 35 : 62) : color.new(#b91c1c, isDarkTheme ? 35 : 62)) : color.new(#b45309, isDarkTheme ? 35 : 62)
 
-    table.cell(botHud, 0, 14, "DIST TF", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.cell(botHud, 1, 14, distTfCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
-    table.merge_cells(botHud, 2, 14, 3, 14)
-    table.cell(botHud, 2, 14, m5AlnCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(tfHud, 0, 14, "DIST TF", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 1, 14, distTfCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.merge_cells(tfHud, 2, 14, 3, 14)
+    table.cell(tfHud, 2, 14, m5AlnCell, bgcolor=distBgCol, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
 
-    table.cell(botHud, 0, 15, "D-LVLS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
-    table.merge_cells(botHud, 1, 15, 3, 15)
-    table.cell(botHud, 1, 15, dLvlsTxt + "  •  " + dMgmtTxt, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.cell(tfHud, 0, 15, "D-LVLS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(tfHud, 1, 15, 3, 15)
+    table.cell(tfHud, 1, 15, dLvlsTxt + "  •  " + dMgmtTxt, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+    // --------------------------------------
+    // BOTTOM RIGHT: ACTIVE TRADE SETUP & TARGET
+    // --------------------------------------
+    setupHud := table.new(position.bottom_right, 4, 8, bgcolor=color.new(c_term_bg, 2), border_width=1, border_color=c_term_bd, frame_color=c_term_bd, frame_width=2)
+
+    table.merge_cells(setupHud, 0, 0, 3, 0)
+    table.cell(setupHud, 0, 0, sharedBanner, bgcolor=c_term_sec, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+    table.merge_cells(setupHud, 0, 1, 3, 1)
+    table.cell(setupHud, 0, 1, "ACTIVE TRADE SETUP & TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_left)
+
+    table.cell(setupHud, 0, 2, (activeDir == 1 ? "▲ " : "▼ ") + signalSide, bgcolor=activeDir == 1 ? color.new(#15803d, isDarkTheme ? 20 : 58) : color.new(#b91c1c, isDarkTheme ? 20 : 58), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 1, 2, "ENT: " + str.tostring(entryPx, format.mintick), bgcolor=c_term_row, text_color=c_lvl_ent, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 2, 2, "SL: " + str.tostring(slPx, format.mintick), bgcolor=c_term_row, text_color=c_lvl_sl, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 3, 2, "TP1: " + str.tostring(tp1Px, format.mintick), bgcolor=c_term_row, text_color=c_lvl_tp1, text_size=ts, text_halign=text.align_center)
+
+    table.cell(setupHud, 0, 3, "TARGETS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.cell(setupHud, 1, 3, "TP2 (" + str.tostring(tp2Mult) + "R): " + str.tostring(tp2Px, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_tp2, text_size=ts, text_halign=text.align_center)
+    table.merge_cells(setupHud, 2, 3, 3, 3)
+    table.cell(setupHud, 2, 3, "TP3 (" + str.tostring(tp3Mult) + "R): " + str.tostring(tp3Px, format.mintick), bgcolor=c_term_bg, text_color=c_lvl_tp3, text_size=ts, text_halign=text.align_center)
+
+    table.cell(setupHud, 0, 4, "TP ODDS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.cell(setupHud, 1, 4, "TP1: " + str.tostring(probTP1) + "%", bgcolor=f_prob_col(probTP1), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 2, 4, "TP2: " + str.tostring(probTP2) + "%", bgcolor=f_prob_col(probTP2), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    table.cell(setupHud, 3, 4, "TP3: " + str.tostring(probTP3) + "%", bgcolor=f_prob_col(probTP3), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+
+    table.cell(setupHud, 0, 5, "REASON", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(setupHud, 1, 5, 3, 5)
+    table.cell(setupHud, 1, 5, fullReason, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+    string moveSlLabel = beReached ? "TRAIL SL (" + trailMode + "): " : "BE TRIGGER (" + str.tostring(beTriggerR) + "R): "
+    table.cell(setupHud, 0, 6, "SL MGMT", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(setupHud, 1, 6, 3, 6)
+    table.cell(setupHud, 1, 6, moveSlLabel + str.tostring(moveSlToPx, format.mintick), bgcolor=beReached ? color.new(#b45309, isDarkTheme ? 35 : 60) : c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+    string swingTgtSummary = "SWING TGT: " + str.tostring(targetSwingPx, format.mintick) + "  |  WK TGT: " + str.tostring(weekTargetPx, format.mintick)
+    table.cell(setupHud, 0, 7, "TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
+    table.merge_cells(setupHud, 1, 7, 3, 7)
+    table.cell(setupHud, 1, 7, swingTgtSummary, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
