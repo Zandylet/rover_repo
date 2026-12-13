@@ -43,6 +43,11 @@ showWkSwing      = input.bool(false, "Show Weekly Swing", group=grp_mgmt)
 showDailyTarget  = input.bool(false, "Show Daily Bias Target Line", group=grp_mgmt)
 showHist         = input.bool(false, "Show Historic Signals", group=grp_mgmt)
 
+grp_exec      = "Execution Filter & Alerts"
+requireHtfAln = input.bool(true, "Require H4 or D1 Alignment for 'A+ EXEC'", group=grp_exec)
+minAlignTfs   = input.int(4, "Min Aligned TFs (out of 7) for 'A+ EXEC'", minval=1, maxval=7, group=grp_exec)
+minRrToTp1    = input.float(1.5, "Min R:R to TP1", minval=0.5, step=0.25, group=grp_exec)
+
 grp_dash     = "Terminal HUD Dashboard"
 showDash     = input.bool(true, "Show HUD Dashboards", group=grp_dash)
 hudTheme     = input.string("Matched Grey", "HUD Color Scheme", options=["Matched Grey", "Classic Terminal Grey", "Midnight Slate", "Warm Sand"], group=grp_dash)
@@ -101,6 +106,7 @@ c_ifvg_bear = #ef4444
 // ==========================================
 bool  isClosed   = barstate.isconfirmed
 float atr        = ta.atr(atrLen)
+float ema50Base  = ta.ema(close, 50)
 float barRange   = math.max(high - low, syminfo.mintick)
 float bodySize   = math.abs(close - open)
 bool  strongBody = (bodySize / barRange) >= minBodyRatio
@@ -116,9 +122,9 @@ var float lastPL = na
 // Standard Support & Resistance + Inverse S/R (S/R Flip) State
 var float supLvl     = na
 var float resLvl     = na
-var float invSupLvl  = na // Former Resistance broken upward -> now Inverse Support
-var float invResLvl  = na // Former Support broken downward -> now Inverse Resistance
-var int   invSrDir   = 0  // 1 = Inverse Support active, -1 = Inverse Resistance active
+var float invSupLvl  = na
+var float invResLvl  = na
+var int   invSrDir   = 0
 
 // Fair Value Gap (FVG) -> Inverse FVG (iFVG) State
 var float bullFvgTop = na
@@ -131,7 +137,7 @@ var bool  bearFvgAct = false
 
 var float ifvgTop    = na
 var float ifvgBot    = na
-var int   ifvgDir    = 0  // 1 = Bullish iFVG (broken Bear FVG), -1 = Bearish iFVG (broken Bull FVG)
+var int   ifvgDir    = 0
 var int   ifvgBar    = na
 
 bool bullSrBounce    = false
@@ -146,7 +152,6 @@ bool bullIFVGRetest  = false
 bool bearIFVGRetest  = false
 
 if isClosed
-    // 1. Update Confirmed Pivot Support & Resistance
     if not na(ph)
         lastPH := ph
         resLvl := ph
@@ -154,7 +159,6 @@ if isClosed
         lastPL := pl
         supLvl := pl
 
-    // 2. Detect Inverse S/R (Resistance flipped to Inverse Support, Support flipped to Inverse Resistance)
     if not na(resLvl) and close > (resLvl + dispBuf) and close[1] <= (resLvl + dispBuf)
         invSupLvl     := resLvl
         supLvl        := resLvl
@@ -167,7 +171,6 @@ if isClosed
         invSrDir      := -1
         bearInvSrFlip := true
 
-    // 3. Detect Standard S/R Bounce / Rejection & Inverse S/R Retest on Closed Candle
     if not na(supLvl) and low <= (supLvl + srTol) and close > supLvl and close > open
         bullSrBounce := true
     if not na(resLvl) and high >= (resLvl - srTol) and close < resLvl and close < open
@@ -178,21 +181,17 @@ if isClosed
     if not na(invResLvl) and high >= (invResLvl - srTol) and close < invResLvl and close < open
         bearInvSrRetest := true
 
-    // 4. Detect 3-Candle FVG & Track Invalidation into Inverse FVG (iFVG)
     float minGap = atr * fvgMinAtr
-    // Bullish FVG: candle[0] low > candle[2] high
     if bar_index >= 2 and low > high[2] and (low - high[2]) >= minGap and close[1] > open[1]
         bullFvgTop := low
         bullFvgBot := high[2]
         bullFvgAct := true
 
-    // Bearish FVG: candle[0] high < candle[2] low
     if bar_index >= 2 and high < low[2] and (low[2] - high) >= minGap and close[1] < open[1]
         bearFvgTop := low[2]
         bearFvgBot := high
         bearFvgAct := true
 
-    // Bearish FVG invalidated by close above bearFvgTop -> Bullish iFVG
     if bearFvgAct and not na(bearFvgTop) and close > bearFvgTop
         ifvgTop     := bearFvgTop
         ifvgBot     := bearFvgBot
@@ -201,7 +200,6 @@ if isClosed
         bearFvgAct  := false
         newBullIFVG := true
 
-    // Bullish FVG invalidated by close below bullFvgBot -> Bearish iFVG
     if bullFvgAct and not na(bullFvgBot) and close < bullFvgBot
         ifvgTop     := bullFvgTop
         ifvgBot     := bullFvgBot
@@ -210,13 +208,11 @@ if isClosed
         bullFvgAct  := false
         newBearIFVG := true
 
-    // Invalidate active iFVG if price closes completely back through it
     if ifvgDir == 1 and not na(ifvgBot) and close < ifvgBot
         ifvgDir := 0
     else if ifvgDir == -1 and not na(ifvgTop) and close > ifvgTop
         ifvgDir := 0
 
-    // Retest of active iFVG zone
     if ifvgDir == 1 and not na(ifvgTop) and not na(ifvgBot) and low <= (ifvgTop + srTol * 0.5) and close >= ifvgBot and close > open
         bullIFVGRetest := true
     if ifvgDir == -1 and not na(ifvgTop) and not na(ifvgBot) and high >= (ifvgBot - srTol * 0.5) and close <= ifvgTop and close < open
@@ -227,8 +223,8 @@ if isClosed
 // ==========================================
 var int    trendDir      = 0
 var string lastEvent     = "INIT"
-var string signalSide    = "BUY"
-var string reasonTxt     = "Bullish Structure"
+var string signalSide    = "WAIT"
+var string reasonTxt     = "Awaiting Structure / S/R / iFVG"
 var int    barsSinceFlip = 999999
 
 bool bullBOS = isClosed and strongBody and not na(lastPH) and (close > (lastPH + dispBuf)) and (close[1] <= (lastPH + dispBuf))
@@ -238,7 +234,6 @@ bool bullCHoCH = bullBOS and trendDir == -1
 bool bearCHoCH = bearBOS and trendDir == 1
 bool canFlip   = barsSinceFlip >= minFlipBars
 
-// Combined S/R, Inverse S/R, and iFVG Triggers (Toggleable)
 bool srBullTrig   = useSRLogic and (bullInvSrFlip or bullInvSrRetest or bullSrBounce)
 bool srBearTrig   = useSRLogic and (bearInvSrFlip or bearInvSrRetest or bearSrReject)
 bool ifvgBullTrig = useIFVGLogic and (newBullIFVG or bullIFVGRetest)
@@ -308,19 +303,12 @@ if isClosed
             barsSinceFlip := 0
 
     if trendDir == 0
-        float ema50 = ta.ema(close, 50)
-        if close >= ema50
-            trendDir   := 1
-            signalSide := "BUY"
-            reasonTxt  := "Price Holding Above 50 EMA"
-        else
-            trendDir   := -1
-            signalSide := "SELL"
-            reasonTxt  := "Price Holding Below 50 EMA"
+        signalSide := "WAIT"
+        reasonTxt  := "Neutral / No Confirmed Structure or Zone"
 
 var int activeDir = 1
 if isClosed
-    activeDir := trendDir >= 0 ? 1 : -1
+    activeDir := trendDir != 0 ? trendDir : (close >= ema50Base ? 1 : -1)
 
 // ==========================================
 // 4. CONFIRMED-CLOSE ENTRY, SL, TP1, TP2, TP3 (S/R & iFVG ANCHORED)
@@ -328,7 +316,6 @@ if isClosed
 float rawAnchorLow  = not na(lastPL) ? lastPL : ta.lowest(low, 20)
 float rawAnchorHigh = not na(lastPH) ? lastPH : ta.highest(high, 20)
 
-// Anchor SL beneath active Support / Inverse Support / Bullish iFVG (or above Resistance / Inverse Resistance / Bearish iFVG)
 float anchorLow = rawAnchorLow
 if useIFVGLogic and ifvgDir == 1 and not na(ifvgBot) and ifvgBot < close
     anchorLow := math.min(anchorLow, ifvgBot)
@@ -414,7 +401,6 @@ if isClosed and not na(entryPx) and not na(slPx)
 
 float moveSlToPx = beReached ? trailPx : entryPx
 
-// Targeted Swing Range, Weekly Swing & Confirmed Daily High/Low
 float swingHighPx   = rawAnchorHigh
 float swingLowPx    = rawAnchorLow
 float swingMidPx    = (swingHighPx + swingLowPx) * 0.5
@@ -507,8 +493,9 @@ if barstate.islast
     lbTP3   := na
 
     if showSignalLevels and not na(entryPx) and not na(slPx)
+        string sideTag = signalSide == "WAIT" ? (activeDir == 1 ? "BUY?" : "SELL?") : signalSide
         [nSL, lb1]    = f_draw_level(na, na, slPx, "SL", c_sl)
-        [nEntry, lb2] = f_draw_level(na, na, entryPx, "Entry (" + signalSide + ")", c_entry)
+        [nEntry, lb2] = f_draw_level(na, na, entryPx, "Entry (" + sideTag + ")", c_entry)
         [nTP1, lb3]   = f_draw_level(na, na, tp1Px, "TP1", c_tp1)
         [nTP2, lb4]   = f_draw_level(na, na, tp2Px, "TP2", c_tp2)
         [nTP3, lb5]   = f_draw_level(na, na, tp3Px, "TP3", c_tp3)
@@ -523,7 +510,6 @@ if barstate.islast
         lbTP2   := lb4
         lbTP3   := lb5
 
-// Plot Support, Resistance, Inverse S/R & Inverse FVG Zone
 if barstate.islast
     line.delete(lSup)
     line.delete(lRes)
@@ -563,7 +549,6 @@ if barstate.islast
             string fName = ifvgDir == 1 ? "BULL iFVG" : "BEAR iFVG"
             bIFVG := box.new(fStart, ifvgTop, fEnd, ifvgBot, xloc=xloc.bar_index, bgcolor=color.new(fCol, 82), border_color=color.new(fCol, 20), border_width=1, text=fName, text_color=c_term_txt, text_size=size.tiny)
 
-// Optional Swing Range (OFF by default)
 if barstate.islast
     line.delete(lRngTop)
     line.delete(lRngBot)
@@ -580,7 +565,6 @@ if barstate.islast
         lbRngTop := label.new(rStart, swingHighPx, "SWING HIGH", xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
         lbRngBot := label.new(rStart, swingLowPx, "SWING LOW", xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
 
-// Optional Weekly Swing Points (OFF by default)
 if barstate.islast
     line.delete(lWkHi)
     line.delete(lWkLo)
@@ -595,7 +579,6 @@ if barstate.islast
         lbWkHi := label.new(wStart, wHighClosed, "W-SWING HIGH " + str.tostring(wHighClosed, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
         lbWkLo := label.new(wStart, wLowClosed, "W-SWING LOW " + str.tostring(wLowClosed, format.mintick), xloc=xloc.bar_index, style=label.style_label_right, color=c_lbl_bg, textcolor=c_term_txt, size=size.tiny)
 
-// Historic signals (OFF by default)
 plotshape(showHist and newBuySignal, title="Historic BUY", style=shape.triangleup, location=location.belowbar, color=c_tp2, size=size.tiny, text="BUY")
 plotshape(showHist and newSellSignal, title="Historic SELL", style=shape.triangledown, location=location.abovebar, color=c_sl, size=size.tiny, text="SELL")
 
@@ -925,7 +908,6 @@ f_dist_trade_tf(int pLen, int aLen, float slBuf, float t1M, float t2M, float t3M
 [po3_1D,  po3_d1D]  = request.security(syminfo.tickerid, "1D",  f_po3_closed(minBodyRatio, po3ExpMult), lookahead=barmerge.lookahead_off)
 [po3_1W,  po3_d1W]  = request.security(syminfo.tickerid, "1W",  f_po3_closed(minBodyRatio, po3ExpMult), lookahead=barmerge.lookahead_off)
 
-// Confirmed-Close Daily & Weekly Bias + Target Liquidity Price Calculation
 var int dailyBiasDir  = 1
 var int weeklyBiasDir = 1
 if isClosed
@@ -991,7 +973,6 @@ string slMoveActionTxt = not hasDist or na(distMvPx) ? "NO DIST TF" :
      (distBeOn ? "TRAIL @ " : "BE @ ") + str.tostring(distMvPx, format.mintick) +
      " | WHEN: " + distTfName + " CLOSE >=" + str.tostring(beTriggerR) + "R + " + trailMode
 
-// Plot Distribution TF Levels & Retest on Chart when active
 var line  ldSL  = na
 var line  ldEnt = na
 var line  ldT1  = na
@@ -1087,7 +1068,6 @@ if not na(tp2Px) and ((activeDir == 1 and close >= tp2Px) or (activeDir == -1 an
 if not na(tp3Px) and ((activeDir == 1 and close >= tp3Px) or (activeDir == -1 and close <= tp3Px))
     probTP3 := 99
 
-// Per-timeframe TP1 probability comparison (M5, M30, 1H, H4)
 float s5   = (d5 == activeDir ? 14.0 : -8.0)   + (po3_d5 == activeDir ? 6.0 : 0.0)   + (lqd5 == activeDir ? 5.0 : 0.0)   + (d1D == activeDir ? 4.0 : 0.0)
 float s30  = (d30 == activeDir ? 15.0 : -8.0)  + (po3_d30 == activeDir ? 8.0 : 0.0)  + (lqd30 == activeDir ? 6.0 : 0.0)  + (d240 == activeDir ? 5.0 : 0.0)
 float s60  = (d60 == activeDir ? 16.0 : -8.0)  + (po3_d60 == activeDir ? 9.0 : 0.0)  + (lqd60 == activeDir ? 7.0 : 0.0)  + (d1D == activeDir ? 6.0 : 0.0)
@@ -1103,7 +1083,6 @@ string bestTp1Tf  = tp1Prob240 >= tp1Prob60 and tp1Prob240 >= tp1Prob30 and tp1P
                    tp1Prob30 >= tp1Prob5 ? "M30" : "M5"
 int    bestTp1Pct = bestTp1Tf == "H4" ? tp1Prob240 : bestTp1Tf == "1H" ? tp1Prob60 : bestTp1Tf == "M30" ? tp1Prob30 : tp1Prob5
 
-// Best execution timeframe & best entry selection (incorporates iFVG & Inverse S/R retest)
 float ifvgMidPx  = (useIFVGLogic and ifvgDir == activeDir and not na(ifvgTop) and not na(ifvgBot)) ? (ifvgTop + ifvgBot) * 0.5 : na
 float invSrRetPx = (useSRLogic and invSrDir == activeDir) ? (activeDir == 1 ? invSupLvl : invResLvl) : na
 
@@ -1121,12 +1100,11 @@ string bestEntryType = hasDist ? (retestStateTxt == "AT RETEST" ? "RET @ " : "SW
 float zoneCenterPx = hasDist and not na(distRetPx) ? distRetPx : not na(ifvgMidPx) ? ifvgMidPx : not na(invSrRetPx) ? invSrRetPx : entryPx
 int   zoneDir      = hasDist ? distDir : activeDir
 
-// Rolling Volume Profile (POC, VAH, VAL) Calculation
-float vpHi = ta.highest(high, vpLookback)
-float vpLo = ta.lowest(low, vpLookback)
-float vpSpan = math.max(vpHi - vpLo, syminfo.mintick * vpBins)
+float vpHi    = ta.highest(high, vpLookback)
+float vpLo    = ta.lowest(low, vpLookback)
+float vpSpan  = math.max(vpHi - vpLo, syminfo.mintick * vpBins)
 float binStep = vpSpan / vpBins
-float barVol = nz(volume) > 0 ? volume : 1.0
+float barVol  = nz(volume) > 0 ? volume : 1.0
 
 var float vpPocPx = na
 var float vpVahPx = na
@@ -1238,11 +1216,28 @@ int bestTfTp1 = bestExecTf == "H4" ? tp1Prob240 : bestExecTf == "1H" ? tp1Prob60
 int bestTfTp2 = int(math.round(f_clamp(bestTfTp1 * (tp1Mult / tp2Mult) * 0.88, 6.0, bestTfTp1 - 4)))
 int bestTfTp3 = int(math.round(f_clamp(bestTfTp1 * (tp1Mult / tp3Mult) * 0.78, 3.0, bestTfTp2 - 4)))
 
+float riskDist    = (not na(entryPx) and not na(slPx)) ? math.abs(entryPx - slPx) : na
+float rewardTp1   = (not na(entryPx) and not na(tp1Px)) ? math.abs(tp1Px - entryPx) : na
+float rrTp1       = (not na(riskDist) and riskDist > 0 and not na(rewardTp1)) ? (rewardTp1 / riskDist) : 0.0
+bool  htfAgrees   = (d240 == activeDir) or (d1D == activeDir)
+bool  rrOk        = rrTp1 >= minRrToTp1
+bool  tfCountOk   = alignedCount >= minAlignTfs
+bool  isAPlusExec = (not requireHtfAln or htfAgrees) and tfCountOk and rrOk and (signalSide != "WAIT")
+
+int confPts = (tfCountOk ? 1 : 0) +
+              (d240 == activeDir ? 1 : 0) +
+              (po3Match ? 1 : 0) +
+              (srConf ? 1 : 0) +
+              (ifvgConf ? 1 : 0)
+
+string execTagTxt = isAPlusExec ? "A+ EXEC (" + str.tostring(confPts) + "/5 | " + str.tostring(rrTp1, "#.##") + "R)" :
+                    "CAUTION (" + str.tostring(confPts) + "/5 | " + str.tostring(rrTp1, "#.##") + "R)"
+
 string tp1CompTxt = "TOP TP1: " + bestTp1Tf + " (" + str.tostring(bestTp1Pct) + "%) | M5:" + str.tostring(tp1Prob5) + "% M30:" + str.tostring(tp1Prob30) + "% 1H:" + str.tostring(tp1Prob60) + "% H4:" + str.tostring(tp1Prob240) + "%"
 
 string po3Summary  = hasDist ? " + " + distTfName + " Dist" : po3Match ? " + PO3" : ""
 string srSummary   = (ifvgConf ? " + iFVG" : "") + (srConf ? (invSrDir == activeDir ? " + Inv-S/R" : " + S/R") : "")
-string fullReason  = reasonTxt + " | " + str.tostring(alignedCount) + "/7 TFs" + po3Summary + srSummary
+string fullReason  = reasonTxt + " | " + str.tostring(alignedCount) + "/7 TFs" + po3Summary + srSummary + " | " + execTagTxt
 
 // ==========================================
 // 8. EQUAL-LENGTH SWAPPED RIGHT-SIDE HUDS (ALL EXISTING INFO PRESERVED)
@@ -1292,7 +1287,6 @@ if showDash and barstate.islast
     ts = f_txt_sz(dashSize)
     tsHdr = size.tiny
 
-    // Shared width anchor across both HUDs so their lengths match
     string sharedBanner = "SMC TERMINAL  •  " + syminfo.ticker + "  •  " + hudTheme
     string dLvlsTxt = hasDist ?
          "SL:" + str.tostring(distSL, format.mintick) + " | ENT:" + str.tostring(distEntry, format.mintick) +
@@ -1364,7 +1358,6 @@ if showDash and barstate.islast
         table.cell(tfHud, 7, r, sTgt,               bgcolor=rowBg,                        text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
         table.cell(tfHud, 8, r, clsTxt,             bgcolor=rowBg,                        text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
 
-    // Row 10: Daily Bias & Target + Weekly Bias & Target
     table.cell(tfHud, 0, 10, "D1 BIAS", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.cell(tfHud, 1, 10, f_bias_txt(dailyBiasDir), bgcolor=f_bias_col(dailyBiasDir), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
     table.merge_cells(tfHud, 2, 10, 4, 10)
@@ -1375,19 +1368,16 @@ if showDash and barstate.islast
     table.merge_cells(tfHud, 7, 10, 8, 10)
     table.cell(tfHud, 7, 10, weeklyRowTxt, bgcolor=weeklyTargetSwp ? color.new(#15803d, isDarkTheme ? 35 : 62) : c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    // Row 11: Swing Range
     string rngTxt = str.tostring(swingLowPx, format.mintick) + " – " + str.tostring(swingHighPx, format.mintick) + "  |  TGT: " + str.tostring(targetSwingPx, format.mintick)
     table.cell(tfHud, 0, 11, "SWING", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(tfHud, 1, 11, 8, 11)
     table.cell(tfHud, 1, 11, rngTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    // Row 12: Weekly Swing
     string wkTxt = str.tostring(wLowClosed, format.mintick) + " – " + str.tostring(wHighClosed, format.mintick) + "  |  W-TGT: " + str.tostring(weekTargetPx, format.mintick)
     table.cell(tfHud, 0, 12, "WK SWG", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(tfHud, 1, 12, 8, 12)
     table.cell(tfHud, 1, 12, wkTxt, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    // Rows 13-15: Retest & Distribution TF Info
     table.cell(tfHud, 0, 13, "M5 RET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(tfHud, 1, 13, 8, 13)
     table.cell(tfHud, 1, 13, m5RetestTxt, bgcolor=m5RetestExpected ? color.new(#b45309, isDarkTheme ? 35 : 60) : c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
@@ -1419,7 +1409,11 @@ if showDash and barstate.islast
     table.merge_cells(setupHud, 0, 1, 3, 1)
     table.cell(setupHud, 0, 1, "ACTIVE TRADE SETUP & TARGET", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=tsHdr, text_halign=text.align_left)
 
-    table.cell(setupHud, 0, 2, (activeDir == 1 ? "▲ " : "▼ ") + signalSide, bgcolor=activeDir == 1 ? color.new(#15803d, isDarkTheme ? 20 : 58) : color.new(#b91c1c, isDarkTheme ? 20 : 58), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
+    string sideCellTxt = signalSide == "WAIT" ? "◆ WAIT" : ((activeDir == 1 ? "▲ " : "▼ ") + signalSide)
+    color  sideCellBg  = signalSide == "WAIT" ? c_term_row :
+         (activeDir == 1 ? color.new(#15803d, isDarkTheme ? 20 : 58) : color.new(#b91c1c, isDarkTheme ? 20 : 58))
+
+    table.cell(setupHud, 0, 2, sideCellTxt, bgcolor=sideCellBg, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 1, 2, "BEST TF: " + bestExecTf, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 2, 2, (highlightSigEnt ? "★ " : "") + bestEntryType + str.tostring(bestEntryPx, format.mintick), bgcolor=highlightSigEnt ? color.new(c_sig_hi, isDarkTheme ? 25 : 45) : c_term_row, text_color=highlightSigEnt ? #000000 : c_lvl_ent, text_size=ts, text_halign=text.align_center)
     table.cell(setupHud, 3, 2, bestExecTf + " TP1: " + str.tostring(bestTfTp1) + "%", bgcolor=f_prob_col(bestTfTp1), text_color=c_term_txt, text_size=ts, text_halign=text.align_center)
@@ -1445,7 +1439,7 @@ if showDash and barstate.islast
 
     table.cell(setupHud, 0, 7, "REASON", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(setupHud, 1, 7, 3, 7)
-    table.cell(setupHud, 1, 7, fullReason, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+    table.cell(setupHud, 1, 7, fullReason, bgcolor=isAPlusExec ? color.new(#15803d, isDarkTheme ? 35 : 68) : c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
     string moveSlLabel = beReached ? "SECURED / TRAIL (" + trailMode + "): " : "MOVE SL @ " + str.tostring(beTriggerR) + "R (OR SWP/BOS) -> "
     string slLockTxt   = moveSlLabel + str.tostring(moveSlToPx, format.mintick) + " (" + trailMode + ")"
@@ -1458,7 +1452,6 @@ if showDash and barstate.islast
     table.merge_cells(setupHud, 1, 9, 3, 9)
     table.cell(setupHud, 1, 9, swingTgtSummary, bgcolor=c_term_row, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
 
-    // Row 10: S/R, Inverse S/R & iFVG Status
     string supStr  = not na(supLvl) ? str.tostring(supLvl, format.mintick) : "—"
     string resStr  = not na(resLvl) ? str.tostring(resLvl, format.mintick) : "—"
     string invStr  = invSrDir == 1 and not na(invSupLvl) ? "INV-SUP:" + str.tostring(invSupLvl, format.mintick) :
@@ -1471,3 +1464,11 @@ if showDash and barstate.islast
     table.cell(setupHud, 0, 10, "S/R iFVG", bgcolor=c_term_hdr, text_color=c_term_mut, text_size=ts, text_halign=text.align_left)
     table.merge_cells(setupHud, 1, 10, 3, 10)
     table.cell(setupHud, 1, 10, srHudTxt, bgcolor=c_term_bg, text_color=c_term_txt, text_size=ts, text_halign=text.align_left)
+
+// ==========================================
+// 9. CONFIRMED-BAR ALERTS
+// ==========================================
+alertcondition(isClosed and newBuySignal and isAPlusExec,      title="A+ BUY Signal",         message="SMC HUD: A+ BUY setup confirmed on {{ticker}} ({{interval}})")
+alertcondition(isClosed and newSellSignal and isAPlusExec,     title="A+ SELL Signal",        message="SMC HUD: A+ SELL setup confirmed on {{ticker}} ({{interval}})")
+alertcondition(isClosed and retestStateTxt == "AT RETEST",     title="Price At Retest Zone",  message="SMC HUD: Price AT RETEST zone on {{ticker}} ({{interval}})")
+alertcondition(isClosed and beReached and not beReached[1],    title="Move SL to Break-Even", message="SMC HUD: BE trigger reached on {{ticker}} ({{interval}})")

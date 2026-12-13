@@ -1,0 +1,888 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+indicator("New_Logic_Rover_Edition", overlay = true, max_lines_count = 180, max_labels_count = 180, max_boxes_count = 100)
+
+// --- Midnight Slate Terminal Palette ---
+color SLATE_BG      = #0B1120
+color SLATE_HEADER  = #111A2E
+color SLATE_PANEL   = #17223B
+color SLATE_ACTIVE  = #1E2F4D
+color SLATE_BORDER  = #2A3B5C
+color SLATE_MUTED   = #64748B
+color SLATE_TEXT    = #F8FAFC
+color SLATE_SUBTEXT = #94A3B8
+color SLATE_ACCENT  = #38BDF8
+color SLATE_BUY     = #10B981
+color SLATE_SELL    = #EF4444
+color SLATE_LONG    = #22D3EE
+color SLATE_SHORT   = #FB7185
+color SLATE_TP      = #34D399
+color SLATE_ZONE    = #334155
+color SLATE_VP      = #F59E0B
+
+// --- Inputs ---
+string GRP_LOGIC = "Signal & Probability Logic"
+float minProbThresh = input.float(57.0, "Minimum Probability Threshold (%)", minval = 1.0, maxval = 99.0, step = 0.5, tooltip = "Minimum technical score for a timeframe to qualify for the selected signal.", group = GRP_LOGIC)
+int atrLen = input.int(14, "ATR Length", minval = 1, tooltip = "ATR lookback used for stop and target distances.", group = GRP_LOGIC)
+float slAtrMult = input.float(1.2, "Stop Loss ATR Multiplier", minval = 0.2, step = 0.1, tooltip = "Stop distance measured in ATR multiples.", group = GRP_LOGIC)
+float tp1AtrMult = input.float(1.5, "TP1 ATR Multiplier", minval = 0.3, step = 0.1, tooltip = "First target distance measured in ATR multiples.", group = GRP_LOGIC)
+float tp2AtrMult = input.float(2.8, "TP2 ATR Multiplier", minval = 0.5, step = 0.1, tooltip = "Second target distance measured in ATR multiples.", group = GRP_LOGIC)
+float tp3AtrMult = input.float(4.2, "TP3 ATR Multiplier", minval = 1.0, step = 0.1, tooltip = "Third target distance measured in ATR multiples.", group = GRP_LOGIC)
+
+string GRP_SIG = "Signal Levels & Timeframe"
+bool showOtherTfSignal = input.bool(true, "Show Other TF Signal", tooltip = "Toggle plotting SL, Entry, TP1, TP2, and TP3 for the selected timeframe on the chart.", group = GRP_SIG)
+string chartSigTfMode = input.string("Highest Prob", "Signal Timeframe", options = ["Highest Prob", "M15", "M30", "H1", "H4", "D1", "W1"], tooltip = "Defaults to Highest Prob or lets you display SL, Entry, TP1, TP2, and TP3 from another timeframe.", group = GRP_SIG)
+
+string GRP_ZONES = "Chart Layers (VP / Bias / FVG / iFVG / S&R / Retest)"
+bool showVp = input.bool(true, "Show Volume Profile (POC / VAH / VAL)", tooltip = "Toggle Volume Profile POC, VAH, and VAL levels on the chart.", group = GRP_ZONES)
+int vpLookback = input.int(60, "Volume Profile Lookback Bars", minval = 10, maxval = 300, tooltip = "Number of bars used to compute POC, VAH, and VAL.", group = GRP_ZONES)
+bool showBiasLevels = input.bool(true, "Show 4H / D1 / W1 Liquidity Bias Levels", tooltip = "Toggle plotting 4H, D1, and W1 liquidity bias levels on the chart.", group = GRP_ZONES)
+bool showFvg = input.bool(true, "Show FVG", tooltip = "Toggle unbroken Fair Value Gaps on the chart.", group = GRP_ZONES)
+int maxFvgCount = input.int(1, "Max FVGs to Show", minval = 0, maxval = 15, tooltip = "Maximum number of recent unbroken FVGs displayed (default 1).", group = GRP_ZONES)
+bool showIfvg = input.bool(true, "Show iFVG", tooltip = "Toggle Inverse Fair Value Gaps (broken/reclaimed FVGs) on the chart.", group = GRP_ZONES)
+int maxIfvgCount = input.int(1, "Max iFVGs to Show", minval = 0, maxval = 15, tooltip = "Maximum number of recent iFVGs displayed (default 1).", group = GRP_ZONES)
+bool showSr = input.bool(true, "Show Support & Resistance (Signal TF)", tooltip = "Shows Support and Resistance levels from the timeframe showing the signal.", group = GRP_ZONES)
+bool showRetest = input.bool(true, "Show Retest Zone (Signal TF)", tooltip = "Shows the retest zone from the timeframe showing the signal.", group = GRP_ZONES)
+
+string GRP_HUD = "HUD & Display Settings"
+bool showHud = input.bool(true, "Show HUD Table", tooltip = "Displays terminal HUD with timeframe direction, PO3, close countdown, structure, TP1 probability, bias, sweep, and execution context.", group = GRP_HUD)
+string hudPosInput = input.string("Top Right", "HUD Position", options = ["Top Right", "Bottom Right", "Top Left", "Bottom Left"], tooltip = "Corner used by the terminal dashboard.", group = GRP_HUD)
+string hudSizeInput = input.string("Small", "HUD Text Size", options = ["Tiny", "Small", "Normal"], tooltip = "Text size used by the terminal dashboard.", group = GRP_HUD)
+
+// --- Display helpers ---
+getTablePos(string pos) =>
+    switch pos
+        "Top Right" => position.top_right
+        "Bottom Right" => position.bottom_right
+        "Top Left" => position.top_left
+        => position.bottom_left
+
+getTextSize(string sz) =>
+    switch sz
+        "Tiny" => size.tiny
+        "Normal" => size.normal
+        => size.small
+
+formatRemaining(int msLeft) =>
+    int totalSec = math.max(0, int(math.floor(msLeft / 1000.0)))
+    int hrs = int(math.floor(totalSec / 3600))
+    int mins = int(math.floor((totalSec % 3600) / 60))
+    int secs = totalSec % 60
+    hrs > 0 ? str.format("{0}h {1}m", hrs, mins) : mins > 0 ? str.format("{0}m {1}s", mins, secs) : str.format("{0}s", secs)
+
+po3ToText(int code) =>
+    code == 3 ? "DISTRIB" : code == 2 ? "MANIP" : "ACCUM"
+
+structToText(int code) =>
+    code == 1 ? "iFVG" : code == 2 ? "FVG" : code == 3 ? "SUP/RES" : "RANGE"
+
+reasonToText(int code) =>
+    code == 1 ? "PO3 Distrib + FVG" : code == 2 ? "iFVG Reclaim + Flow" : code == 3 ? "Sweep + S/R Level" : "Range Expansion"
+
+biasToText(int direction) =>
+    direction == 1 ? "BULL" : direction == -1 ? "BEAR" : "NEUTRAL"
+
+dirColToText(int direction) =>
+    direction == 1 ? "LONG" : direction == -1 ? "SHORT" : "FLAT"
+
+formatProbBar(float pct) =>
+    int clamped = math.max(0, math.min(100, int(math.round(pct))))
+    int filled = math.max(0, math.min(5, int(math.round(clamped / 20.0))))
+    string bar = ""
+    for j = 0 to 4
+        bar += (j < filled ? "▮" : "▯")
+    str.format("{0} {1}%", bar, str.tostring(clamped))
+
+// --- Volume Profile (POC, VAH, VAL) over lookback window ---
+calcVolumeProfile(int lenBars) =>
+    int safeLen = math.max(10, math.min(lenBars, bar_index + 1))
+    float hiBound = ta.highest(high, safeLen)
+    float loBound = ta.lowest(low, safeLen)
+    float span = math.max(hiBound - loBound, syminfo.mintick * 10)
+    int numBins = 24
+    float binSize = span / numBins
+    float[] binVols = array.new_float(numBins, 0.0)
+
+    for b = 0 to safeLen - 1
+        float bH = high[b]
+        float bL = low[b]
+        float bV = nz(volume[b], 1.0)
+        float bMid = 0.5 * (bH + bL)
+        int binIdx = math.max(0, math.min(numBins - 1, int(math.floor((bMid - loBound) / binSize))))
+        array.set(binVols, binIdx, array.get(binVols, binIdx) + bV)
+
+    int pocIdx = 0
+    float maxVol = -1.0
+    float totalVol = 0.0
+    for k = 0 to numBins - 1
+        float v = array.get(binVols, k)
+        totalVol += v
+        if v > maxVol
+            maxVol := v
+            pocIdx := k
+
+    float pocPrice = loBound + (pocIdx + 0.5) * binSize
+    float targetVaVol = totalVol * 0.70
+    float accVol = maxVol
+    int vaLowIdx = pocIdx
+    int vaHighIdx = pocIdx
+
+    while accVol < targetVaVol and (vaLowIdx > 0 or vaHighIdx < numBins - 1)
+        float upVol = vaHighIdx < numBins - 1 ? array.get(binVols, vaHighIdx + 1) : -1.0
+        float dnVol = vaLowIdx > 0 ? array.get(binVols, vaLowIdx - 1) : -1.0
+        if upVol >= dnVol and vaHighIdx < numBins - 1
+            vaHighIdx += 1
+            accVol += upVol
+        else if vaLowIdx > 0
+            vaLowIdx -= 1
+            accVol += dnVol
+        else if vaHighIdx < numBins - 1
+            vaHighIdx += 1
+            accVol += upVol
+        else
+            break
+
+    float valPrice = loBound + vaLowIdx * binSize
+    float vahPrice = loBound + (vaHighIdx + 1) * binSize
+    [pocPrice, vahPrice, valPrice]
+
+[vpPoc, vpVah, vpVal] = calcVolumeProfile(vpLookback)
+
+// --- Per-timeframe signal & structure model ---
+// Scores are technical rule scores, not statistically calibrated hit probabilities.
+evalTfMetrics(int lenAtr, float stopMult, float target1Mult, float target2Mult, float target3Mult) =>
+    float atrValue = ta.atr(lenAtr)
+    float safeAtr = not na(atrValue) and atrValue > 0 ? atrValue : syminfo.mintick * 10
+    float priorHigh = ta.highest(high[1], 20)
+    float priorLow = ta.lowest(low[1], 20)
+    float safeRange = math.max(priorHigh - priorLow, safeAtr)
+    float rangePosition = (close - priorLow) / safeRange
+
+    bool rawBullFvg = low > high[2]
+    bool rawBearFvg = high < low[2]
+
+    // When an FVG is broken/reclaimed, it converts into an iFVG rather than remaining an FVG.
+    bool bullIfvgBroken = (high[1] < low[3] and close > high[2]) or (rawBullFvg and close < high[2])
+    bool bearIfvgBroken = (low[1] > high[3] and close < low[2]) or (rawBearFvg and close > low[2])
+
+    bool bullFvg = rawBullFvg and not bullIfvgBroken
+    bool bearFvg = rawBearFvg and not bearIfvgBroken
+
+    bool sweptLow = low < priorLow and close > priorLow
+    bool sweptHigh = high > priorHigh and close < priorHigh
+
+    float fvgTop = bullFvg ? low : bearFvg ? low[2] : na
+    float fvgBot = bullFvg ? high[2] : bearFvg ? high : na
+    int fvgDir = bullFvg ? 1 : bearFvg ? -1 : 0
+
+    // iFVG represents the broken/inverted gap level (flipped polarity: broken bull FVG -> sell/bear iFVG, broken bear FVG -> buy/bull iFVG).
+    float ifvgTop = bullIfvgBroken ? low : bearIfvgBroken ? low[2] : na
+    float ifvgBot = bullIfvgBroken ? high[2] : bearIfvgBroken ? high : na
+    int ifvgDir = bullIfvgBroken ? -1 : bearIfvgBroken ? 1 : 0
+
+    float srRes = priorHigh
+    float srSup = priorLow
+    float retestCenter = sweptLow ? priorLow : sweptHigh ? priorHigh : close
+    float retestHalf = safeAtr * 0.25
+
+    bool hasIfvg = bullIfvgBroken or bearIfvgBroken
+    bool hasFvg = bullFvg or bearFvg
+
+    int structureCode = 4
+    if hasIfvg
+        structureCode := 1
+    else if hasFvg
+        structureCode := 2
+    else if sweptLow or sweptHigh or math.abs(close - priorHigh) <= safeAtr * 0.25 or math.abs(close - priorLow) <= safeAtr * 0.25
+        structureCode := 3
+
+    int po3Code = 1
+    if sweptLow or sweptHigh or (math.abs(close - open) < safeAtr * 0.25 and high - low > safeAtr * 1.1)
+        po3Code := 2
+    else if (hasFvg or hasIfvg) and math.abs(close - open) >= safeAtr * 0.45
+        po3Code := 3
+
+    float bullPoints = 45.0
+    float bearPoints = 45.0
+    if sweptLow
+        bullPoints += 18.0
+    if sweptHigh
+        bearPoints += 18.0
+    if bullFvg
+        bullPoints += 12.0
+    if bearFvg
+        bearPoints += 12.0
+    if ifvgDir == 1
+        bullPoints += 15.0
+    if ifvgDir == -1
+        bearPoints += 15.0
+    if po3Code == 3 and close > open
+        bullPoints += 10.0
+    if po3Code == 3 and close < open
+        bearPoints += 10.0
+    if rangePosition < 0.35
+        bullPoints += 6.0
+    if rangePosition > 0.65
+        bearPoints += 6.0
+
+    int direction = bullPoints >= bearPoints + 5.0 ? 1 : bearPoints >= bullPoints + 5.0 ? -1 : 0
+    float rawScore = math.min(92.0, math.max(35.0, math.max(bullPoints, bearPoints)))
+    float tp1Score = math.min(94.0, math.max(30.0, rawScore))
+    float tp2Score = math.min(85.0, math.max(20.0, rawScore * 0.78))
+    float tp3Score = math.min(75.0, math.max(12.0, rawScore * 0.60))
+
+    float entryPrice = close
+    float stopPrice = direction == 1 ? close - safeAtr * stopMult : direction == -1 ? close + safeAtr * stopMult : close
+    float target1Price = direction == 1 ? close + safeAtr * target1Mult : direction == -1 ? close - safeAtr * target1Mult : close
+    float target2Price = direction == 1 ? close + safeAtr * target2Mult : direction == -1 ? close - safeAtr * target2Mult : close
+    float target3Price = direction == 1 ? close + safeAtr * target3Mult : direction == -1 ? close - safeAtr * target3Mult : close
+    float sweepPrice = direction == 1 ? priorHigh : direction == -1 ? priorLow : math.abs(priorHigh - close) < math.abs(close - priorLow) ? priorHigh : priorLow
+
+    int reasonCode = 4
+    if po3Code == 3 and hasFvg
+        reasonCode := 1
+    else if structureCode == 1
+        reasonCode := 2
+    else if structureCode == 3
+        reasonCode := 3
+
+    // Return the prior completed candle's result to avoid using an unfinished source-TF candle.
+    [direction[1], tp1Score[1], tp2Score[1], tp3Score[1], entryPrice[1], stopPrice[1], target1Price[1], target2Price[1], target3Price[1], po3Code[1], structureCode[1], sweepPrice[1], reasonCode[1], fvgTop[1], fvgBot[1], fvgDir[1], ifvgTop[1], ifvgBot[1], ifvgDir[1], srRes[1], srSup[1], retestCenter[1], retestHalf[1]]
+
+// --- Multi-timeframe data ---
+[d1, p1_1, p2_1, p3_1, e1, s1, t1_1, t2_1, t3_1, po1, st1, sw1, rs1, fvTop1, fvBot1, fvDir1, ifvTop1, ifvBot1, ifvDir1, srRes1, srSup1, rtCen1, rtHalf1] = request.security(syminfo.tickerid, "1", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[d5, p1_5, p2_5, p3_5, e5, s5, t1_5, t2_5, t3_5, po5, st5, sw5, rs5, fvTop5, fvBot5, fvDir5, ifvTop5, ifvBot5, ifvDir5, srRes5, srSup5, rtCen5, rtHalf5] = request.security(syminfo.tickerid, "5", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[d15, p1_15, p2_15, p3_15, e15, s15, t1_15, t2_15, t3_15, po15, st15, sw15, rs15, fvTop15, fvBot15, fvDir15, ifvTop15, ifvBot15, ifvDir15, srRes15, srSup15, rtCen15, rtHalf15] = request.security(syminfo.tickerid, "15", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[d30, p1_30, p2_30, p3_30, e30, s30, t1_30, t2_30, t3_30, po30, st30, sw30, rs30, fvTop30, fvBot30, fvDir30, ifvTop30, ifvBot30, ifvDir30, srRes30, srSup30, rtCen30, rtHalf30] = request.security(syminfo.tickerid, "30", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[d60, p1_60, p2_60, p3_60, e60, s60, t1_60, t2_60, t3_60, po60, st60, sw60, rs60, fvTop60, fvBot60, fvDir60, ifvTop60, ifvBot60, ifvDir60, srRes60, srSup60, rtCen60, rtHalf60] = request.security(syminfo.tickerid, "60", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[d240, p1_240, p2_240, p3_240, e240, s240, t1_240, t2_240, t3_240, po240, st240, sw240, rs240, fvTop240, fvBot240, fvDir240, ifvTop240, ifvBot240, ifvDir240, srRes240, srSup240, rtCen240, rtHalf240] = request.security(syminfo.tickerid, "240", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[dD, p1_D, p2_D, p3_D, eD, sD, t1_D, t2_D, t3_D, poD, stD, swD, rsD, fvTopD, fvBotD, fvDirD, ifvTopD, ifvBotD, ifvDirD, srResD, srSupD, rtCenD, rtHalfD] = request.security(syminfo.tickerid, "D", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+[dW, wP1, wP2, wP3, wEntry, wStop, wT1, wT2, wT3, wPo, wSt, swW, wReason, fvTopW, fvBotW, fvDirW, ifvTopW, ifvBotW, ifvDirW, srResW, srSupW, rtCenW, rtHalfW] = request.security(syminfo.tickerid, "W", evalTfMetrics(atrLen, slAtrMult, tp1AtrMult, tp2AtrMult, tp3AtrMult), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+int rem1 = request.security(syminfo.tickerid, "1", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int rem5 = request.security(syminfo.tickerid, "5", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int rem15 = request.security(syminfo.tickerid, "15", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int rem30 = request.security(syminfo.tickerid, "30", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int rem60 = request.security(syminfo.tickerid, "60", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int rem240 = request.security(syminfo.tickerid, "240", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+int remD = request.security(syminfo.tickerid, "D", time_close - timenow, gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+// --- Select highest-scoring candidate from M15, M30, H1, H4 ---
+string bestCandTf = ""
+int bestCandDir = 0
+float bestCandTp1P = 0.0
+float bestCandTp2P = 0.0
+float bestCandTp3P = 0.0
+float bestCandE = close
+float bestCandSl = close
+float bestCandT1 = close
+float bestCandT2 = close
+float bestCandT3 = close
+int bestCandRs = 4
+
+if not na(d15) and d15 != 0 and p1_15 >= bestCandTp1P
+    bestCandTf := "M15"
+    bestCandDir := d15
+    bestCandTp1P := p1_15
+    bestCandTp2P := p2_15
+    bestCandTp3P := p3_15
+    bestCandE := e15
+    bestCandSl := s15
+    bestCandT1 := t1_15
+    bestCandT2 := t2_15
+    bestCandT3 := t3_15
+    bestCandRs := rs15
+if not na(d30) and d30 != 0 and p1_30 >= bestCandTp1P
+    bestCandTf := "M30"
+    bestCandDir := d30
+    bestCandTp1P := p1_30
+    bestCandTp2P := p2_30
+    bestCandTp3P := p3_30
+    bestCandE := e30
+    bestCandSl := s30
+    bestCandT1 := t1_30
+    bestCandT2 := t2_30
+    bestCandT3 := t3_30
+    bestCandRs := rs30
+if not na(d60) and d60 != 0 and p1_60 >= bestCandTp1P
+    bestCandTf := "H1"
+    bestCandDir := d60
+    bestCandTp1P := p1_60
+    bestCandTp2P := p2_60
+    bestCandTp3P := p3_60
+    bestCandE := e60
+    bestCandSl := s60
+    bestCandT1 := t1_60
+    bestCandT2 := t2_60
+    bestCandT3 := t3_60
+    bestCandRs := rs60
+if not na(d240) and d240 != 0 and p1_240 >= bestCandTp1P
+    bestCandTf := "H4"
+    bestCandDir := d240
+    bestCandTp1P := p1_240
+    bestCandTp2P := p2_240
+    bestCandTp3P := p3_240
+    bestCandE := e240
+    bestCandSl := s240
+    bestCandT1 := t1_240
+    bestCandT2 := t2_240
+    bestCandT3 := t3_240
+    bestCandRs := rs240
+
+// --- Highest TP1 probability timeframe across all evaluated TFs ---
+string highestProbTf = "M1"
+float highestProbVal = nz(p1_1)
+if nz(p1_5) > highestProbVal
+    highestProbTf := "M5"
+    highestProbVal := nz(p1_5)
+if nz(p1_15) > highestProbVal
+    highestProbTf := "M15"
+    highestProbVal := nz(p1_15)
+if nz(p1_30) > highestProbVal
+    highestProbTf := "M30"
+    highestProbVal := nz(p1_30)
+if nz(p1_60) > highestProbVal
+    highestProbTf := "H1"
+    highestProbVal := nz(p1_60)
+if nz(p1_240) > highestProbVal
+    highestProbTf := "H4"
+    highestProbVal := nz(p1_240)
+if nz(p1_D) > highestProbVal
+    highestProbTf := "D1"
+    highestProbVal := nz(p1_D)
+if nz(wP1) > highestProbVal
+    highestProbTf := "W1"
+    highestProbVal := nz(wP1)
+
+// --- Persistent, close-confirmed signal state ---
+var bool sigActive = false
+var string sigTf = ""
+var int sigDir = 0
+var float sigEntry = na
+var float sigSl = na
+var float sigTp1 = na
+var float sigTp2 = na
+var float sigTp3 = na
+var float sigTp1P = 0.0
+var float sigTp2P = 0.0
+var float sigTp3P = 0.0
+var int sigReason = 4
+
+getLockedTfProb(string tfName) =>
+    tfName == "M15" ? p1_15 : tfName == "M30" ? p1_30 : tfName == "H1" ? p1_60 : tfName == "H4" ? p1_240 : 0.0
+
+if barstate.isconfirmed
+    bool invalidatedThisClose = false
+    if sigActive
+        float currentLockedProb = getLockedTfProb(sigTf)
+        bool slHit = (sigDir == 1 and low <= sigSl) or (sigDir == -1 and high >= sigSl)
+        bool droppedBelowFloor = currentLockedProb < minProbThresh
+        bool higherCandidateExists = bestCandTf != "" and bestCandTp1P >= minProbThresh and bestCandTp1P > currentLockedProb
+        if slHit or droppedBelowFloor
+            sigActive := false
+            sigTf := ""
+            sigDir := 0
+            invalidatedThisClose := true
+        if not invalidatedThisClose and higherCandidateExists
+            sigActive := true
+            sigTf := bestCandTf
+            sigDir := bestCandDir
+            sigEntry := bestCandE
+            sigSl := bestCandSl
+            sigTp1 := bestCandT1
+            sigTp2 := bestCandT2
+            sigTp3 := bestCandT3
+            sigTp1P := bestCandTp1P
+            sigTp2P := bestCandTp2P
+            sigTp3P := bestCandTp3P
+            sigReason := bestCandRs
+        else if sigActive
+            sigTp1P := currentLockedProb
+    else if bestCandTf != "" and bestCandTp1P >= minProbThresh
+        sigActive := true
+        sigTf := bestCandTf
+        sigDir := bestCandDir
+        sigEntry := bestCandE
+        sigSl := bestCandSl
+        sigTp1 := bestCandT1
+        sigTp2 := bestCandT2
+        sigTp3 := bestCandT3
+        sigTp1P := bestCandTp1P
+        sigTp2P := bestCandTp2P
+        sigTp3P := bestCandTp3P
+        sigReason := bestCandRs
+
+// --- Resolve chart signal levels (always keeps SL, Entry, TP1, TP2, TP3 available) ---
+string resolvedChartTf = chartSigTfMode == "Highest Prob" ? highestProbTf : chartSigTfMode
+
+int chartSigDir = switch resolvedChartTf
+    "M15" => nz(d15)
+    "M30" => nz(d30)
+    "H1"  => nz(d60)
+    "H4"  => nz(d240)
+    "D1"  => nz(dD)
+    "W1"  => nz(dW)
+    => nz(d5)
+
+float chartSigEntry = switch resolvedChartTf
+    "M15" => nz(e15, close)
+    "M30" => nz(e30, close)
+    "H1"  => nz(e60, close)
+    "H4"  => nz(e240, close)
+    "D1"  => nz(eD, close)
+    "W1"  => nz(wEntry, close)
+    => nz(e5, close)
+
+float chartSigSl = switch resolvedChartTf
+    "M15" => nz(s15, close)
+    "M30" => nz(s30, close)
+    "H1"  => nz(s60, close)
+    "H4"  => nz(s240, close)
+    "D1"  => nz(sD, close)
+    "W1"  => nz(wStop, close)
+    => nz(s5, close)
+
+float chartSigTp1 = switch resolvedChartTf
+    "M15" => nz(t1_15, close)
+    "M30" => nz(t1_30, close)
+    "H1"  => nz(t1_60, close)
+    "H4"  => nz(t1_240, close)
+    "D1"  => nz(t1_D, close)
+    "W1"  => nz(wT1, close)
+    => nz(t1_5, close)
+
+float chartSigTp2 = switch resolvedChartTf
+    "M15" => nz(t2_15, close)
+    "M30" => nz(t2_30, close)
+    "H1"  => nz(t2_60, close)
+    "H4"  => nz(t2_240, close)
+    "D1"  => nz(t2_D, close)
+    "W1"  => nz(wT2, close)
+    => nz(t2_5, close)
+
+float chartSigTp3 = switch resolvedChartTf
+    "M15" => nz(t3_15, close)
+    "M30" => nz(t3_30, close)
+    "H1"  => nz(t3_60, close)
+    "H4"  => nz(t3_240, close)
+    "D1"  => nz(t3_D, close)
+    "W1"  => nz(wT3, close)
+    => nz(t3_5, close)
+
+float chartSigTp1P = switch resolvedChartTf
+    "M15" => nz(p1_15)
+    "M30" => nz(p1_30)
+    "H1"  => nz(p1_60)
+    "H4"  => nz(p1_240)
+    "D1"  => nz(p1_D)
+    "W1"  => nz(wP1)
+    => nz(p1_5)
+
+float chartSigTp2P = switch resolvedChartTf
+    "M15" => nz(p2_15)
+    "M30" => nz(p2_30)
+    "H1"  => nz(p2_60)
+    "H4"  => nz(p2_240)
+    "D1"  => nz(p2_D)
+    "W1"  => nz(wP2)
+    => nz(p2_5)
+
+float chartSigTp3P = switch resolvedChartTf
+    "M15" => nz(p3_15)
+    "M30" => nz(p3_30)
+    "H1"  => nz(p3_60)
+    "H4"  => nz(p3_240)
+    "D1"  => nz(p3_D)
+    "W1"  => nz(wP3)
+    => nz(p3_5)
+
+// --- Active signal timeframe & structure values ---
+string activeSigTf = resolvedChartTf
+float sigTfRes = activeSigTf == "M15" ? srRes15 : activeSigTf == "M30" ? srRes30 : activeSigTf == "H1" ? srRes60 : activeSigTf == "H4" ? srRes240 : activeSigTf == "D1" ? srResD : activeSigTf == "W1" ? srResW : ta.highest(high[1], 20)
+float sigTfSup = activeSigTf == "M15" ? srSup15 : activeSigTf == "M30" ? srSup30 : activeSigTf == "H1" ? srSup60 : activeSigTf == "H4" ? srSup240 : activeSigTf == "D1" ? srSupD : activeSigTf == "W1" ? srSupW : ta.lowest(low[1], 20)
+float sigTfRetestCen = activeSigTf == "M15" ? rtCen15 : activeSigTf == "M30" ? rtCen30 : activeSigTf == "H1" ? rtCen60 : activeSigTf == "H4" ? rtCen240 : activeSigTf == "D1" ? rtCenD : activeSigTf == "W1" ? rtCenW : close
+float sigTfRetestHalf = activeSigTf == "M15" ? rtHalf15 : activeSigTf == "M30" ? rtHalf30 : activeSigTf == "H1" ? rtHalf60 : activeSigTf == "H4" ? rtHalf240 : activeSigTf == "D1" ? rtHalfD : activeSigTf == "W1" ? rtHalfW : syminfo.mintick * 10
+
+float srcFvgTop = activeSigTf == "M15" ? fvTop15 : activeSigTf == "M30" ? fvTop30 : activeSigTf == "H1" ? fvTop60 : activeSigTf == "H4" ? fvTop240 : activeSigTf == "D1" ? fvTopD : activeSigTf == "W1" ? fvTopW : (low > high[2] ? low : high < low[2] ? low[2] : na)
+float srcFvgBot = activeSigTf == "M15" ? fvBot15 : activeSigTf == "M30" ? fvBot30 : activeSigTf == "H1" ? fvBot60 : activeSigTf == "H4" ? fvBot240 : activeSigTf == "D1" ? fvBotD : activeSigTf == "W1" ? fvBotW : (low > high[2] ? high[2] : high < low[2] ? high : na)
+int srcFvgDir = activeSigTf == "M15" ? fvDir15 : activeSigTf == "M30" ? fvDir30 : activeSigTf == "H1" ? fvDir60 : activeSigTf == "H4" ? fvDir240 : activeSigTf == "D1" ? fvDirD : activeSigTf == "W1" ? fvDirW : (low > high[2] ? 1 : high < low[2] ? -1 : 0)
+
+float srcIfvgTop = activeSigTf == "M15" ? ifvTop15 : activeSigTf == "M30" ? ifvTop30 : activeSigTf == "H1" ? ifvTop60 : activeSigTf == "H4" ? ifvTop240 : activeSigTf == "D1" ? ifvTopD : activeSigTf == "W1" ? ifvTopW : na
+float srcIfvgBot = activeSigTf == "M15" ? ifvBot15 : activeSigTf == "M30" ? ifvBot30 : activeSigTf == "H1" ? ifvBot60 : activeSigTf == "H4" ? ifvBot240 : activeSigTf == "D1" ? ifvBotD : activeSigTf == "W1" ? ifvBotW : na
+int srcIfvgDir = activeSigTf == "M15" ? ifvDir15 : activeSigTf == "M30" ? ifvDir30 : activeSigTf == "H1" ? ifvDir60 : activeSigTf == "H4" ? ifvDir240 : activeSigTf == "D1" ? ifvDirD : activeSigTf == "W1" ? ifvDirW : 0
+
+// Ensure an active FVG and an iFVG do not occupy the exact same level simultaneously.
+bool sameZoneAsIfvg = not na(srcFvgTop) and not na(srcFvgBot) and not na(srcIfvgTop) and not na(srcIfvgBot) and math.abs(math.max(srcFvgTop, srcFvgBot) - math.max(srcIfvgTop, srcIfvgBot)) <= syminfo.mintick * 2 and math.abs(math.min(srcFvgTop, srcFvgBot) - math.min(srcIfvgTop, srcIfvgBot)) <= syminfo.mintick * 2
+bool renderFvgNow = showFvg and maxFvgCount > 0 and not na(srcFvgTop) and not na(srcFvgBot) and srcFvgDir != 0 and not sameZoneAsIfvg
+bool renderIfvgNow = showIfvg and maxIfvgCount > 0 and not na(srcIfvgTop) and not na(srcIfvgBot) and srcIfvgDir != 0
+
+// --- Compare M5 and M15 estimates relative to selected direction ---
+int refDir = sigActive ? sigDir : bestCandDir != 0 ? bestCandDir : chartSigDir
+float m5Tp1Score = refDir == 0 ? p1_5 : d5 == refDir ? p1_5 : math.max(25.0, 100.0 - p1_5)
+float m15Tp1Score = refDir == 0 ? p1_15 : d15 == refDir ? p1_15 : math.max(25.0, 100.0 - p1_15)
+string ltfWinner = m5Tp1Score >= m15Tp1Score ? "M5" : "M15"
+float ltfWinProb = math.max(m5Tp1Score, m15Tp1Score)
+string m5Action = refDir == 1 ? "BUY on M5" : refDir == -1 ? "SELL on M5" : "WAIT (Neutral)"
+
+// --- Historical FVG / iFVG box pools (retest zone style: green = buy, red = sell, no same-level overlap) ---
+var box[] fvgBoxes = array.new_box()
+var box[] ifvgBoxes = array.new_box()
+
+if barstate.isconfirmed
+    if renderFvgNow
+        color fvgBase = srcFvgDir == 1 ? SLATE_BUY : SLATE_SELL
+        color fvgFill = color.new(fvgBase, 80)
+        color fvgBdr = color.new(fvgBase, 35)
+        box nb = box.new(math.max(0, bar_index - 15), math.max(srcFvgTop, srcFvgBot), bar_index + 6, math.min(srcFvgTop, srcFvgBot), xloc = xloc.bar_index, border_color = fvgBdr, bgcolor = fvgFill, text = "FVG [" + activeSigTf + "]", text_color = fvgBase, text_size = size.tiny)
+        array.push(fvgBoxes, nb)
+        while array.size(fvgBoxes) > maxFvgCount
+            box.delete(array.shift(fvgBoxes))
+
+    if renderIfvgNow
+        color ifvgBase = srcIfvgDir == 1 ? SLATE_BUY : SLATE_SELL
+        color ifvgFill = color.new(ifvgBase, 80)
+        color ifvgBdr = color.new(ifvgBase, 35)
+        box nib = box.new(math.max(0, bar_index - 15), math.max(srcIfvgTop, srcIfvgBot), bar_index + 6, math.min(srcIfvgTop, srcIfvgBot), xloc = xloc.bar_index, border_color = ifvgBdr, bgcolor = ifvgFill, text = "iFVG [" + activeSigTf + "]", text_color = ifvgBase, text_size = size.tiny)
+        array.push(ifvgBoxes, nib)
+        while array.size(ifvgBoxes) > maxIfvgCount
+            box.delete(array.shift(ifvgBoxes))
+
+if not showFvg or maxFvgCount == 0
+    while array.size(fvgBoxes) > 0
+        box.delete(array.shift(fvgBoxes))
+
+if not showIfvg or maxIfvgCount == 0
+    while array.size(ifvgBoxes) > 0
+        box.delete(array.shift(ifvgBoxes))
+
+// --- Volume Profile (POC, VAH, VAL) bounded lines & labels ---
+var line vpPocLine = na
+var line vpVahLine = na
+var line vpValLine = na
+var label vpPocLabel = na
+var label vpVahLabel = na
+var label vpValLabel = na
+
+// --- 4H / D1 / W1 Liquidity Bias levels bounded lines & labels ---
+var line bias4hLine = na
+var line biasD1Line = na
+var line biasW1Line = na
+var label bias4hLabel = na
+var label biasD1Label = na
+var label biasW1Label = na
+
+// --- Signal-TF Support/Resistance & Retest Zone ---
+var line srResLine = na
+var line srSupLine = na
+var label srResLabel = na
+var label srSupLabel = na
+var box retestBox = na
+
+if barstate.islast
+    // Extend S/R across the bounded signal range (tagBar = bar_index + 8) and slightly further right.
+    int zoneStart = math.max(0, bar_index - 35)
+    int zoneEnd = bar_index + 12
+    int vpStart = math.max(0, bar_index - math.min(vpLookback, 80))
+
+    // Volume Profile (POC, VAH, VAL)
+    if showVp and not na(vpPoc) and not na(vpVah) and not na(vpVal)
+        string pocTxt = "POC " + str.tostring(vpPoc, format.mintick)
+        string vahTxt = "VAH " + str.tostring(vpVah, format.mintick)
+        string valTxt = "VAL " + str.tostring(vpVal, format.mintick)
+        if na(vpPocLine)
+            vpPocLine := line.new(vpStart, vpPoc, zoneEnd, vpPoc, xloc = xloc.bar_index, extend = extend.none, color = SLATE_VP, width = 2, style = line.style_solid)
+            vpVahLine := line.new(vpStart, vpVah, zoneEnd, vpVah, xloc = xloc.bar_index, extend = extend.none, color = color.new(SLATE_VP, 25), width = 1, style = line.style_dashed)
+            vpValLine := line.new(vpStart, vpVal, zoneEnd, vpVal, xloc = xloc.bar_index, extend = extend.none, color = color.new(SLATE_VP, 25), width = 1, style = line.style_dashed)
+            vpPocLabel := label.new(zoneEnd, vpPoc, pocTxt, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = SLATE_VP, size = size.tiny)
+            vpVahLabel := label.new(zoneEnd, vpVah, vahTxt, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = SLATE_VP, size = size.tiny)
+            vpValLabel := label.new(zoneEnd, vpVal, valTxt, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = SLATE_VP, size = size.tiny)
+        else
+            line.set_xy1(vpPocLine, vpStart, vpPoc)
+            line.set_xy2(vpPocLine, zoneEnd, vpPoc)
+            line.set_xy1(vpVahLine, vpStart, vpVah)
+            line.set_xy2(vpVahLine, zoneEnd, vpVah)
+            line.set_xy1(vpValLine, vpStart, vpVal)
+            line.set_xy2(vpValLine, zoneEnd, vpVal)
+            label.set_xy(vpPocLabel, zoneEnd, vpPoc)
+            label.set_text(vpPocLabel, pocTxt)
+            label.set_xy(vpVahLabel, zoneEnd, vpVah)
+            label.set_text(vpVahLabel, vahTxt)
+            label.set_xy(vpValLabel, zoneEnd, vpVal)
+            label.set_text(vpValLabel, valTxt)
+    else
+        if not na(vpPocLine)
+            line.delete(vpPocLine)
+            vpPocLine := na
+        if not na(vpVahLine)
+            line.delete(vpVahLine)
+            vpVahLine := na
+        if not na(vpValLine)
+            line.delete(vpValLine)
+            vpValLine := na
+        if not na(vpPocLabel)
+            label.delete(vpPocLabel)
+            vpPocLabel := na
+        if not na(vpVahLabel)
+            label.delete(vpVahLabel)
+            vpVahLabel := na
+        if not na(vpValLabel)
+            label.delete(vpValLabel)
+            vpValLabel := na
+
+    // 4H / D1 / W1 Liquidity Bias Levels
+    if showBiasLevels
+        int bStart = math.max(0, bar_index - 35)
+        int bEnd = bar_index + 10
+        color c4h = d240 == 1 ? SLATE_BUY : d240 == -1 ? SLATE_SELL : SLATE_ACCENT
+        color cD1 = dD == 1 ? SLATE_BUY : dD == -1 ? SLATE_SELL : SLATE_ACCENT
+        color cW1 = dW == 1 ? SLATE_BUY : dW == -1 ? SLATE_SELL : SLATE_ACCENT
+        string t4h = str.format("4H BIAS ({0}) {1}", biasToText(d240), str.tostring(sw240, format.mintick))
+        string tD1 = str.format("D1 BIAS ({0}) {1}", biasToText(dD), str.tostring(swD, format.mintick))
+        string tW1 = str.format("W1 BIAS ({0}) {1}", biasToText(dW), str.tostring(swW, format.mintick))
+
+        if na(bias4hLine)
+            bias4hLine := line.new(bStart, sw240, bEnd, sw240, xloc = xloc.bar_index, extend = extend.none, color = color.new(c4h, 20), width = 1, style = line.style_dashed)
+            biasD1Line := line.new(bStart, swD, bEnd, swD, xloc = xloc.bar_index, extend = extend.none, color = color.new(cD1, 20), width = 1, style = line.style_dashed)
+            biasW1Line := line.new(bStart, swW, bEnd, swW, xloc = xloc.bar_index, extend = extend.none, color = color.new(cW1, 20), width = 1, style = line.style_dashed)
+            bias4hLabel := label.new(bEnd, sw240, t4h, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_HEADER, textcolor = c4h, size = size.tiny)
+            biasD1Label := label.new(bEnd, swD, tD1, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_HEADER, textcolor = cD1, size = size.tiny)
+            biasW1Label := label.new(bEnd, swW, tW1, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_HEADER, textcolor = cW1, size = size.tiny)
+        else
+            line.set_xy1(bias4hLine, bStart, sw240)
+            line.set_xy2(bias4hLine, bEnd, sw240)
+            line.set_color(bias4hLine, color.new(c4h, 20))
+            line.set_xy1(biasD1Line, bStart, swD)
+            line.set_xy2(biasD1Line, bEnd, swD)
+            line.set_color(biasD1Line, color.new(cD1, 20))
+            line.set_xy1(biasW1Line, bStart, swW)
+            line.set_xy2(biasW1Line, bEnd, swW)
+            line.set_color(biasW1Line, color.new(cW1, 20))
+            label.set_xy(bias4hLabel, bEnd, sw240)
+            label.set_text(bias4hLabel, t4h)
+            label.set_textcolor(bias4hLabel, c4h)
+            label.set_xy(biasD1Label, bEnd, swD)
+            label.set_text(biasD1Label, tD1)
+            label.set_textcolor(biasD1Label, cD1)
+            label.set_xy(biasW1Label, bEnd, swW)
+            label.set_text(biasW1Label, tW1)
+            label.set_textcolor(biasW1Label, cW1)
+    else
+        if not na(bias4hLine)
+            line.delete(bias4hLine)
+            bias4hLine := na
+        if not na(biasD1Line)
+            line.delete(biasD1Line)
+            biasD1Line := na
+        if not na(biasW1Line)
+            line.delete(biasW1Line)
+            biasW1Line := na
+        if not na(bias4hLabel)
+            label.delete(bias4hLabel)
+            bias4hLabel := na
+        if not na(biasD1Label)
+            label.delete(biasD1Label)
+            biasD1Label := na
+        if not na(biasW1Label)
+            label.delete(biasW1Label)
+            biasW1Label := na
+
+    if showSr and not na(sigTfRes) and not na(sigTfSup)
+        string resTxt = "RES [" + activeSigTf + "] " + str.tostring(sigTfRes, format.mintick)
+        string supTxt = "SUP [" + activeSigTf + "] " + str.tostring(sigTfSup, format.mintick)
+        if na(srResLine)
+            srResLine := line.new(zoneStart, sigTfRes, zoneEnd, sigTfRes, xloc = xloc.bar_index, extend = extend.none, color = color.new(SLATE_SHORT, 25), width = 1, style = line.style_dotted)
+            srSupLine := line.new(zoneStart, sigTfSup, zoneEnd, sigTfSup, xloc = xloc.bar_index, extend = extend.none, color = color.new(SLATE_LONG, 25), width = 1, style = line.style_dotted)
+            srResLabel := label.new(zoneEnd, sigTfRes, resTxt, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = SLATE_SHORT, size = size.tiny)
+            srSupLabel := label.new(zoneEnd, sigTfSup, supTxt, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = SLATE_LONG, size = size.tiny)
+        else
+            line.set_xy1(srResLine, zoneStart, sigTfRes)
+            line.set_xy2(srResLine, zoneEnd, sigTfRes)
+            line.set_xy1(srSupLine, zoneStart, sigTfSup)
+            line.set_xy2(srSupLine, zoneEnd, sigTfSup)
+            label.set_xy(srResLabel, zoneEnd, sigTfRes)
+            label.set_text(srResLabel, resTxt)
+            label.set_xy(srSupLabel, zoneEnd, sigTfSup)
+            label.set_text(srSupLabel, supTxt)
+    else
+        if not na(srResLine)
+            line.delete(srResLine)
+            srResLine := na
+        if not na(srSupLine)
+            line.delete(srSupLine)
+            srSupLine := na
+        if not na(srResLabel)
+            label.delete(srResLabel)
+            srResLabel := na
+        if not na(srSupLabel)
+            label.delete(srSupLabel)
+            srSupLabel := na
+
+    float rtTop = sigTfRetestCen + sigTfRetestHalf
+    float rtBot = sigTfRetestCen - sigTfRetestHalf
+    if showRetest and not na(rtTop) and not na(rtBot)
+        string rtTxt = "RETEST [" + activeSigTf + "]"
+        if na(retestBox)
+            retestBox := box.new(math.max(0, bar_index - 15), rtTop, bar_index + 6, rtBot, xloc = xloc.bar_index, border_color = color.new(SLATE_ACCENT, 35), bgcolor = color.new(SLATE_ZONE, 80), text = rtTxt, text_color = SLATE_ACCENT, text_size = size.tiny)
+        else
+            box.set_left(retestBox, math.max(0, bar_index - 15))
+            box.set_top(retestBox, rtTop)
+            box.set_right(retestBox, bar_index + 6)
+            box.set_bottom(retestBox, rtBot)
+            box.set_text(retestBox, rtTxt)
+    else if not na(retestBox)
+        box.delete(retestBox)
+        retestBox := na
+
+// --- Bounded SL, Entry, TP1, TP2, TP3 signal lines (no hovering box) ---
+var line sigSlLine = na
+var line sigEntryLine = na
+var line sigTp1Line = na
+var line sigTp2Line = na
+var line sigTp3Line = na
+var label sigSlLabel = na
+var label sigEntryLabel = na
+var label sigTp1Label = na
+var label sigTp2Label = na
+var label sigTp3Label = na
+
+if barstate.islast
+    if showOtherTfSignal
+        color stopColor = SLATE_SHORT
+        color entryColor = SLATE_LONG
+        color targetColor = SLATE_TP
+        int startBar = math.max(0, bar_index - 25)
+        int tagBar = bar_index + 8
+        string tfTag = "[" + resolvedChartTf + "]"
+        string slText = "SL " + tfTag + " " + str.tostring(chartSigSl, format.mintick) + " (" + str.tostring(100.0 - chartSigTp1P, "#.#") + "%)"
+        string entryText = "ENTRY " + tfTag + " " + str.tostring(chartSigEntry, format.mintick)
+        string tp1Text = "TP1 " + tfTag + " " + str.tostring(chartSigTp1, format.mintick) + " (" + str.tostring(chartSigTp1P, "#.#") + "%)"
+        string tp2Text = "TP2 " + tfTag + " " + str.tostring(chartSigTp2, format.mintick) + " (" + str.tostring(chartSigTp2P, "#.#") + "%)"
+        string tp3Text = "TP3 " + tfTag + " " + str.tostring(chartSigTp3, format.mintick) + " (" + str.tostring(chartSigTp3P, "#.#") + "%)"
+
+        if na(sigSlLine)
+            sigSlLine := line.new(startBar, chartSigSl, tagBar, chartSigSl, xloc = xloc.bar_index, extend = extend.none, color = stopColor, width = 1, style = line.style_dashed)
+            sigEntryLine := line.new(startBar, chartSigEntry, tagBar, chartSigEntry, xloc = xloc.bar_index, extend = extend.none, color = entryColor, width = 2)
+            sigTp1Line := line.new(startBar, chartSigTp1, tagBar, chartSigTp1, xloc = xloc.bar_index, extend = extend.none, color = targetColor, width = 2)
+            sigTp2Line := line.new(startBar, chartSigTp2, tagBar, chartSigTp2, xloc = xloc.bar_index, extend = extend.none, color = color.new(targetColor, 25), width = 1)
+            sigTp3Line := line.new(startBar, chartSigTp3, tagBar, chartSigTp3, xloc = xloc.bar_index, extend = extend.none, color = color.new(targetColor, 45), width = 1)
+            sigSlLabel := label.new(tagBar, chartSigSl, slText, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = stopColor, size = size.tiny)
+            sigEntryLabel := label.new(tagBar, chartSigEntry, entryText, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = entryColor, size = size.tiny)
+            sigTp1Label := label.new(tagBar, chartSigTp1, tp1Text, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = targetColor, size = size.tiny)
+            sigTp2Label := label.new(tagBar, chartSigTp2, tp2Text, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = color.new(targetColor, 20), size = size.tiny)
+            sigTp3Label := label.new(tagBar, chartSigTp3, tp3Text, xloc = xloc.bar_index, style = label.style_label_left, color = SLATE_PANEL, textcolor = color.new(targetColor, 35), size = size.tiny)
+        else
+            line.set_xy1(sigSlLine, startBar, chartSigSl)
+            line.set_xy2(sigSlLine, tagBar, chartSigSl)
+            line.set_xy1(sigEntryLine, startBar, chartSigEntry)
+            line.set_xy2(sigEntryLine, tagBar, chartSigEntry)
+            line.set_xy1(sigTp1Line, startBar, chartSigTp1)
+            line.set_xy2(sigTp1Line, tagBar, chartSigTp1)
+            line.set_xy1(sigTp2Line, startBar, chartSigTp2)
+            line.set_xy2(sigTp2Line, tagBar, chartSigTp2)
+            line.set_xy1(sigTp3Line, startBar, chartSigTp3)
+            line.set_xy2(sigTp3Line, tagBar, chartSigTp3)
+            label.set_xy(sigSlLabel, tagBar, chartSigSl)
+            label.set_text(sigSlLabel, slText)
+            label.set_xy(sigEntryLabel, tagBar, chartSigEntry)
+            label.set_text(sigEntryLabel, entryText)
+            label.set_xy(sigTp1Label, tagBar, chartSigTp1)
+            label.set_text(sigTp1Label, tp1Text)
+            label.set_xy(sigTp2Label, tagBar, chartSigTp2)
+            label.set_text(sigTp2Label, tp2Text)
+            label.set_xy(sigTp3Label, tagBar, chartSigTp3)
+            label.set_text(sigTp3Label, tp3Text)
+    else if not na(sigSlLine)
+        line.delete(sigSlLine)
+        line.delete(sigEntryLine)
+        line.delete(sigTp1Line)
+        line.delete(sigTp2Line)
+        line.delete(sigTp3Line)
+        label.delete(sigSlLabel)
+        label.delete(sigEntryLabel)
+        label.delete(sigTp1Label)
+        label.delete(sigTp2Label)
+        label.delete(sigTp3Label)
+        sigSlLine := na
+        sigEntryLine := na
+        sigTp1Line := na
+        sigTp2Line := na
+        sigTp3Line := na
+        sigSlLabel := na
+        sigEntryLabel := na
+        sigTp1Label := na
+        sigTp2Label := na
+        sigTp3Label := na
+
+// --- Midnight Slate Trading Terminal HUD ---
+// Columns: 0=TF | 1=DIR | 2=PO3 | 3=CLOSE | 4=STRUCT | 5=TP1 PROB
+var table hud = na
+if showHud and barstate.islast
+    if na(hud)
+        hud := table.new(getTablePos(hudPosInput), 6, 14, bgcolor = color.new(SLATE_BG, 5), border_width = 1, border_color = SLATE_BORDER, frame_width = 2, frame_color = SLATE_BORDER)
+        table.merge_cells(hud, 0, 0, 5, 0)
+        table.merge_cells(hud, 1, 9, 5, 9)
+        table.merge_cells(hud, 1, 10, 5, 10)
+        table.merge_cells(hud, 1, 11, 5, 11)
+        table.merge_cells(hud, 1, 12, 5, 12)
+        table.merge_cells(hud, 1, 13, 5, 13)
+    string textSize = getTextSize(hudSizeInput)
+    string activeTfForStar = resolvedChartTf
+
+    // Terminal Banner Header
+    string bannerText = str.format("ROVER TERMINAL  •  TOP TF: {0} ({1}%)", highestProbTf, str.tostring(highestProbVal, "#.#"))
+    table.cell(hud, 0, 0, bannerText, text_color = SLATE_TEXT, bgcolor = SLATE_HEADER, text_size = textSize, text_halign = text.align_left)
+
+    // Column Headers
+    table.cell(hud, 0, 1, "TF", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+    table.cell(hud, 1, 1, "DIR", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+    table.cell(hud, 2, 1, "PO3", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+    table.cell(hud, 3, 1, "CLOSE", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+    table.cell(hud, 4, 1, "STRUCT", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+    table.cell(hud, 5, 1, "TP1 PROB", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize)
+
+    string[] tfNames = array.from("M1", "M5", "M15", "M30", "H1", "H4", "D1")
+    int[] dirCodes = array.from(d1, d5, d15, d30, d60, d240, dD)
+    int[] poCodes = array.from(po1, po5, po15, po30, po60, po240, poD)
+    int[] remTimes = array.from(rem1, rem5, rem15, rem30, rem60, rem240, remD)
+    int[] structureCodes = array.from(st1, st5, st15, st30, st60, st240, stD)
+    float[] tp1Scores = array.from(nz(p1_1), nz(p1_5), nz(p1_15), nz(p1_30), nz(p1_60), nz(p1_240), nz(p1_D))
+
+    for i = 0 to 6
+        string rawTf = array.get(tfNames, i)
+        int rowDir = array.get(dirCodes, i)
+        float rowTp1 = array.get(tp1Scores, i)
+        bool isSelected = rawTf == activeTfForStar or rawTf == highestProbTf
+        string displayTf = rawTf == activeTfForStar ? "▸ " + rawTf : rawTf == highestProbTf ? "★ " + rawTf : rawTf
+        color tfColor = rawTf == activeTfForStar ? SLATE_ACCENT : rawTf == highestProbTf ? SLATE_TP : SLATE_TEXT
+        color rowBackground = isSelected ? SLATE_ACTIVE : color.new(SLATE_BG, 5)
+        color dirColor = rowDir == 1 ? SLATE_BUY : rowDir == -1 ? SLATE_SELL : SLATE_MUTED
+        color probColor = rowTp1 >= minProbThresh ? SLATE_TP : rowTp1 >= 45.0 ? SLATE_TEXT : SLATE_SUBTEXT
+        int rowIdx = i + 2
+
+        table.cell(hud, 0, rowIdx, displayTf, text_color = tfColor, bgcolor = rowBackground, text_size = textSize, text_halign = text.align_left)
+        table.cell(hud, 1, rowIdx, dirColToText(rowDir), text_color = dirColor, bgcolor = rowBackground, text_size = textSize)
+        table.cell(hud, 2, rowIdx, po3ToText(array.get(poCodes, i)), text_color = SLATE_ACCENT, bgcolor = rowBackground, text_size = textSize)
+        table.cell(hud, 3, rowIdx, formatRemaining(array.get(remTimes, i)), text_color = SLATE_SUBTEXT, bgcolor = rowBackground, text_size = textSize)
+        table.cell(hud, 4, rowIdx, structToText(array.get(structureCodes, i)), text_color = SLATE_TEXT, bgcolor = rowBackground, text_size = textSize)
+        table.cell(hud, 5, rowIdx, formatProbBar(rowTp1), text_color = probColor, bgcolor = rowBackground, text_size = textSize, text_halign = text.align_right)
+
+    // Preserved Terminal Footer Telemetry Rows
+    string biasText = str.format("4H:{0} ({1}) | 1D:{2} ({3}) | 1W:{4} ({5})", biasToText(d240), str.tostring(sw240, format.mintick), biasToText(dD), str.tostring(swD, format.mintick), biasToText(dW), str.tostring(swW, format.mintick))
+    table.cell(hud, 0, 9, "BIAS", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize, text_halign = text.align_left)
+    table.cell(hud, 1, 9, biasText, text_color = SLATE_ACCENT, bgcolor = color.new(SLATE_BG, 5), text_size = textSize, text_halign = text.align_left)
+
+    float sweepTarget = sigActive ? (sigDir == 1 ? sw240 : swD) : sw240
+    table.cell(hud, 0, 10, "SWEEP PX", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize, text_halign = text.align_left)
+    table.cell(hud, 1, 10, str.tostring(sweepTarget, format.mintick), text_color = SLATE_TEXT, bgcolor = color.new(SLATE_BG, 5), text_size = textSize, text_halign = text.align_left)
+
+    int reasonToShow = sigActive ? sigReason : bestCandRs
+    table.cell(hud, 0, 11, "REASON", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize, text_halign = text.align_left)
+    table.cell(hud, 1, 11, reasonToText(reasonToShow), text_color = SLATE_TP, bgcolor = color.new(SLATE_BG, 5), text_size = textSize, text_halign = text.align_left)
+
+    color actionColor = refDir == 1 ? SLATE_BUY : refDir == -1 ? SLATE_SELL : SLATE_SUBTEXT
+    table.cell(hud, 0, 12, "M5 EXEC", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize, text_halign = text.align_left)
+    table.cell(hud, 1, 12, m5Action, text_color = actionColor, bgcolor = color.new(SLATE_BG, 5), text_size = textSize, text_halign = text.align_left)
+
+    string lowerTfText = str.format("{0} higher ({1}% vs M5:{2}% / M15:{3}%)", ltfWinner, str.tostring(ltfWinProb, "#.#"), str.tostring(m5Tp1Score, "#.#"), str.tostring(m15Tp1Score, "#.#"))
+    table.cell(hud, 0, 13, "M5 vs M15", text_color = SLATE_SUBTEXT, bgcolor = SLATE_PANEL, text_size = textSize, text_halign = text.align_left)
+    table.cell(hud, 1, 13, lowerTfText, text_color = SLATE_TEXT, bgcolor = color.new(SLATE_BG, 5), text_size = textSize, text_halign = text.align_left)
