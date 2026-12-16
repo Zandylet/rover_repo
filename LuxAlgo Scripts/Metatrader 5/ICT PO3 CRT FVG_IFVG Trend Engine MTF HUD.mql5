@@ -168,11 +168,11 @@ bool EvalTimeframe(ENUM_TIMEFRAMES tf, double &price_out, int &trend_out, string
 
    bool po3_bull = (trend_out == 1) && ((l[1] < acc_lo_out && c[1] > acc_lo_out) || (l[0] < acc_lo_out && c[0] > acc_lo_out));
    bool po3_bear = (trend_out == -1) && ((h[1] > acc_hi_out && c[1] < acc_hi_out) || (h[0] > acc_hi_out && c[0] < acc_hi_out));
-   bool has_po3  = po3_bull || po3_bear
+   bool has_po3  = po3_bull || po3_bear;
 
    bool crt_bull = (trend_out == 1) && (l[1] < l[2]) && (c[1] > l[2]) && (c[1] > o[1]);
    bool crt_bear = (trend_out == -1) && (h[1] > h[2]) && (c[1] < h[2]) && (c[1] < o[1]);
-   bool has_crt  = crt_bull || crt_bear
+   bool has_crt  = crt_bull || crt_bear;
 
    if(has_po3 && has_crt) setup_out = "PO3 + CRT";
    else if(has_po3)       setup_out = "PO3";
