@@ -1,0 +1,6 @@
+open trade a
+   - move SL to break even
+
+take next trade 2 with SL of trade 1 of the above
+
+move stop on trade 2 and open trade 3 with stop loss of trade 2

@@ -1,0 +1,13 @@
+Use M15 Timeframe
+
+Use Swigh High/Low (ZigZag) [ChartPrime]
+
+  * Mark the Swing High and Swing Low (Major Range)
+  * Determine Market Direction 
+  * Find Strong & Weak Range 
+       - Strong holds
+       - Weak to be broken
+       
+ Internal Structure
+   * swing with the same concepts of the Major but handle with care
+   *

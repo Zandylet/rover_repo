@@ -1,0 +1,588 @@
+//+------------------------------------------------------------------+
+//|                                  PO3_CRT_FVG_PartialTP_EA.mq5    |
+//|         MT5 Auto-Execution EA with PO3 + CRT + FVG & Partial TPs |
+//+------------------------------------------------------------------+
+#property copyright "Custom MQL5 EA"
+#property link      ""
+#property version   "1.10"
+#property strict
+
+#include <Trade\Trade.mqh>
+
+//--- Trade & Risk Settings
+input group "Trade & Risk Management"
+input ulong          InpMagicNumber         = 20261216;      // EA Magic Number
+input double         InpLotSize             = 0.01;          // Lot Size (Default = 0.01)
+input int            InpMaxConcurrentTrades = 1;             // Max Concurrent Trades (Default = 1)
+input int            InpSlippagePts         = 20;            // Max Slippage (Points)
+input bool           InpMoveSLToBE          = true;          // Move SL to Breakeven After TP1
+input int            InpBEBufferPts         = 5;             // Breakeven Buffer Beyond Entry (Points)
+
+//--- Visual Toggles (Clean Dashboard & Signal-Only FVG)
+input group "Chart & Dashboard Toggles"
+input bool           InpShowSignalFVG       = true;          // Show FVG Related to Signal Only
+input bool           InpShowHUD             = true;          // Show Clean Status HUD
+
+//--- Timeframe Settings
+input group "Timeframe Settings"
+input ENUM_TIMEFRAMES InpMainTF  = PERIOD_H1;               // Main Timeframe (Trend & PO3)
+input ENUM_TIMEFRAMES InpMinorTF = PERIOD_M5;               // Minor Entry Timeframe (CRT & FVG)
+
+//--- Strategy Parameters
+input group "Trend, PO3, CRT & FVG Logic"
+input int            InpTrendEMALen = 50;                    // Trend EMA Length
+input int            InpAccumBars   = 3;                     // PO3 Accumulation Lookback (Bars)
+input int            InpFVGMinPts   = 20;                    // Min Minor-TF FVG Size (Points)
+input double         InpSLBuffer    = 0.0005;                // SL Sweep Buffer (Price)
+
+//--- TP1 / TP2 / TP3 Multiples & Partial Close %
+input group "Take Profit Targets & Partial Closes"
+input double         InpTP1_R        = 1.5;                  // TP1 Risk-to-Reward (R)
+input double         InpTP1_ClosePct = 40.0;                 // TP1 Partial Close (% of Initial Lot)
+input double         InpTP2_R        = 2.5;                  // TP2 Risk-to-Reward (R)
+input double         InpTP2_ClosePct = 35.0;                 // TP2 Partial Close (% of Initial Lot)
+input double         InpTP3_R        = 4.0;                  // TP3 Risk-to-Reward (R) (Remainder Closes Here)
+
+//--- Global State
+CTrade   g_trade;
+
+bool     g_bull_manip = false;
+bool     g_bear_manip = false;
+double   g_manip_low  = 0.0;
+double   g_manip_high = 0.0;
+datetime g_last_htf_time = 0;
+
+bool     g_waiting_bull_fvg = false;
+double   g_cand_bull_top    = 0.0;
+double   g_cand_bull_bot    = 0.0;
+
+bool     g_waiting_bear_fvg = false;
+double   g_cand_bear_top    = 0.0;
+double   g_cand_bear_bot    = 0.0;
+
+// Signal-specific FVG (shown only when a signal is active)
+bool     g_has_signal_fvg   = false;
+int      g_signal_fvg_dir   = 0; // 1 = Bull FVG for Long, -1 = Bear FVG for Short
+double   g_signal_fvg_top   = 0.0;
+double   g_signal_fvg_bot   = 0.0;
+
+datetime g_last_signal_bar  = 0;
+int      g_active_dir       = 0; // 1 = Long, -1 = Short, 0 = None
+bool     g_tp1_hit          = false;
+bool     g_tp2_hit          = false;
+double   g_active_entry     = 0.0;
+double   g_active_sl        = 0.0;
+double   g_active_tp1       = 0.0;
+double   g_active_tp2       = 0.0;
+double   g_active_tp3       = 0.0;
+
+string   g_prefix           = "PO3_CRT_EA_";
+
+//+------------------------------------------------------------------+
+//| Normalize Lot Volume to Symbol Constraints                       |
+//+------------------------------------------------------------------+
+double NormalizeLot(double vol)
+{
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minv = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxv = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+
+   if(step <= 0.0) step = 0.01;
+   double normed = MathFloor(vol / step) * step;
+   normed = MathMax(minv, MathMin(maxv, normed));
+   return NormalizeDouble(normed, 2);
+}
+
+//+------------------------------------------------------------------+
+//| Count Open Positions Belonging to This EA                         |
+//+------------------------------------------------------------------+
+int CountEAPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      count++;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Format Countdown Seconds                                         |
+//+------------------------------------------------------------------+
+string FormatCountdown(long rem_sec)
+{
+   if(rem_sec < 0) rem_sec = 0;
+   long hrs  = rem_sec / 3600;
+   long mins = (rem_sec % 3600) / 60;
+   long secs = rem_sec % 60;
+   if(hrs > 0)
+      return StringFormat("%02d:%02d:%02d", hrs, mins, secs);
+   return StringFormat("%02d:%02d", mins, secs);
+}
+
+//+------------------------------------------------------------------+
+//| Evaluate Single Timeframe for HUD & Main Trend/PO3               |
+//+------------------------------------------------------------------+
+bool EvalTimeframe(ENUM_TIMEFRAMES tf, double &price_out, int &trend_out, string &setup_out, string &closes_out, double &acc_hi_out, double &acc_lo_out)
+{
+   double c[], h[], l[], o[];
+   datetime t[];
+   ArraySetAsSeries(c, true);
+   ArraySetAsSeries(h, true);
+   ArraySetAsSeries(l, true);
+   ArraySetAsSeries(o, true);
+   ArraySetAsSeries(t, true);
+
+   int needed = MathMax(InpTrendEMALen + 5, InpAccumBars + 5);
+   if(CopyClose(_Symbol, tf, 0, needed, c) < 4 ||
+      CopyHigh(_Symbol, tf, 0, needed, h) < 4 ||
+      CopyLow(_Symbol, tf, 0, needed, l) < 4 ||
+      CopyOpen(_Symbol, tf, 0, needed, o) < 4 ||
+      CopyTime(_Symbol, tf, 0, 2, t) < 1)
+   {
+      price_out = 0.0; trend_out = 0; setup_out = "—"; closes_out = "—";
+      acc_hi_out = 0.0; acc_lo_out = 0.0;
+      return false;
+   }
+
+   price_out = c[0];
+
+   int ema_handle = iMA(_Symbol, tf, InpTrendEMALen, 0, MODE_EMA, PRICE_CLOSE);
+   double ema_buf[1];
+   bool ema_ok = (ema_handle != INVALID_HANDLE && CopyBuffer(ema_handle, 0, 0, 1, ema_buf) == 1);
+   if(ema_handle != INVALID_HANDLE) IndicatorRelease(ema_handle);
+
+   trend_out = 0;
+   if(ema_ok)
+   {
+      if(c[0] > ema_buf[0]) trend_out = 1;
+      else if(c[0] < ema_buf[0]) trend_out = -1;
+   }
+
+   acc_hi_out = h[ArrayMaximum(h, 1, InpAccumBars)];
+   acc_lo_out = l[ArrayMinimum(l, 1, InpAccumBars)];
+
+   bool po3_bull = (trend_out == 1) && ((l[1] < acc_lo_out && c[1] > acc_lo_out) || (l[0] < acc_lo_out && c[0] > acc_lo_out));
+   bool po3_bear = (trend_out == -1) && ((h[1] > acc_hi_out && c[1] < acc_hi_out) || (h[0] > acc_hi_out && c[0] < acc_hi_out));
+   bool has_po3  = po3_bull || po3_bear
+
+   bool crt_bull = (trend_out == 1) && (l[1] < l[2]) && (c[1] > l[2]) && (c[1] > o[1]);
+   bool crt_bear = (trend_out == -1) && (h[1] > h[2]) && (c[1] < h[2]) && (c[1] < o[1]);
+   bool has_crt  = crt_bull || crt_bear
+
+   if(has_po3 && has_crt) setup_out = "PO3 + CRT";
+   else if(has_po3)       setup_out = "PO3";
+   else if(has_crt)       setup_out = "CRT";
+   else                   setup_out = "—";
+
+   long rem_sec = (long)((t[0] + PeriodSeconds(tf)) - TimeCurrent());
+   closes_out = FormatCountdown(rem_sec);
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Draw Only the FVG Box Related to the Active Signal               |
+//+------------------------------------------------------------------+
+void DrawSignalFVGBOX()
+{
+   string obj_name = g_prefix + "SIGNAL_FVG";
+   if(ObjectFind(0, obj_name) >= 0)
+      ObjectDelete(0, obj_name);
+
+   if(!InpShowSignalFVG || !g_has_signal_fvg || g_active_dir == 0)
+      return;
+
+   if(g_signal_fvg_top <= 0.0 || g_signal_fvg_bot <= 0.0)
+      return;
+
+   datetime t1 = TimeCurrent() - PeriodSeconds(_Period) * 8;
+   datetime t2 = TimeCurrent() + PeriodSeconds(_Period) * 14;
+
+   ObjectCreate(0, obj_name, OBJ_RECTANGLE, 0, t1, g_signal_fvg_top, t2, g_signal_fvg_bot);
+   color box_col = (g_signal_fvg_dir == 1) ? clrTeal : clrCrimson;
+   ObjectSetInteger(0, obj_name, OBJPROP_COLOR, box_col);
+   ObjectSetInteger(0, obj_name, OBJPROP_FILL, true);
+   ObjectSetInteger(0, obj_name, OBJPROP_BACK, true);
+   ObjectSetInteger(0, obj_name, OBJPROP_SELECTABLE, false);
+}
+
+//+------------------------------------------------------------------+
+//| Draw Clean HUD Panel                                             |
+//+------------------------------------------------------------------+
+void DrawCleanHUD(string tfs[], double prices[], string closes[], int trends[], string setups[], string suggest_tf, int open_count)
+{
+   string hud_bg = g_prefix + "HUD_BG";
+   if(!InpShowHUD)
+   {
+      ObjectsDeleteAll(0, g_prefix + "HUD_");
+      return;
+   }
+
+   int y_base = 22;
+   int row_h  = 17;
+   int rows   = 11;
+
+   if(ObjectFind(0, hud_bg) < 0)
+      ObjectCreate(0, hud_bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+
+   ObjectSetInteger(0, hud_bg, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, hud_bg, OBJPROP_XDISTANCE, 315);
+   ObjectSetInteger(0, hud_bg, OBJPROP_YDISTANCE, y_base);
+   ObjectSetInteger(0, hud_bg, OBJPROP_XSIZE, 300);
+   ObjectSetInteger(0, hud_bg, OBJPROP_YSIZE, rows * row_h + 10);
+   ObjectSetInteger(0, hud_bg, OBJPROP_BGCOLOR, C'19,23,34');
+   ObjectSetInteger(0, hud_bg, OBJPROP_BORDER_COLOR, C'54,58,69');
+   ObjectSetInteger(0, hud_bg, OBJPROP_BACK, false);
+
+   string hdr = g_prefix + "HUD_HDR";
+   if(ObjectFind(0, hdr) < 0) ObjectCreate(0, hdr, OBJ_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, hdr, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+   ObjectSetInteger(0, hdr, OBJPROP_XDISTANCE, 305);
+   ObjectSetInteger(0, hdr, OBJPROP_YDISTANCE, y_base + 5);
+   ObjectSetInteger(0, hdr, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, hdr, OBJPROP_FONTSIZE, 8);
+   ObjectSetString(0, hdr, OBJPROP_TEXT, "TF      Price         Closes In   Trend PO3/CRT");
+
+   for(int i = 0; i < 5; i++)
+   {
+      string rn = g_prefix + "HUD_R" + IntegerToString(i);
+      if(ObjectFind(0, rn) < 0) ObjectCreate(0, rn, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, rn, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+      ObjectSetInteger(0, rn, OBJPROP_XDISTANCE, 305);
+      ObjectSetInteger(0, rn, OBJPROP_YDISTANCE, y_base + 5 + (i + 1) * row_h);
+      ObjectSetInteger(0, rn, OBJPROP_FONTSIZE, 8);
+
+      string arrow = (trends[i] == 1) ? "^ " : (trends[i] == -1 ? "v " : "- ");
+      color  col   = (setups[i] != "—") ? (trends[i] == 1 ? clrMediumSeaGreen : clrTomato) : clrSilver;
+      string txt   = StringFormat("%-4s  %-10s  %-8s  %s%s", tfs[i], DoubleToString(prices[i], _Digits), closes[i], arrow, setups[i]);
+
+      ObjectSetInteger(0, rn, OBJPROP_COLOR, col);
+      ObjectSetString(0, rn, OBJPROP_TEXT, txt);
+   }
+
+   string info[5];
+   info[0] = "Suggest : " + suggest_tf + " | Trades: " + IntegerToString(open_count) + "/" + IntegerToString(InpMaxConcurrentTrades);
+   info[1] = "Signal  : " + (g_active_dir == 1 ? "LONG" : (g_active_dir == -1 ? "SHORT" : "IDLE")) + " (" + DoubleToString(NormalizeLot(InpLotSize), 2) + " lot)";
+   info[2] = "E / SL  : " + (g_active_entry > 0 ? DoubleToString(g_active_entry, _Digits) + " / " + DoubleToString(g_active_sl, _Digits) : "—");
+   info[3] = "TP1/TP2 : " + (g_active_tp1 > 0 ? DoubleToString(g_active_tp1, _Digits) + " / " + DoubleToString(g_active_tp2, _Digits) : "—");
+   info[4] = "TP3     : " + (g_active_tp3 > 0 ? DoubleToString(g_active_tp3, _Digits) + " (" + DoubleToString(InpTP3_R, 1) + "R)" : "—");
+
+   for(int j = 0; j < 5; j++)
+   {
+      string en = g_prefix + "HUD_E" + IntegerToString(j);
+      if(ObjectFind(0, en) < 0) ObjectCreate(0, en, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, en, OBJPROP_CORNER, CORNER_RIGHT_UPPER);
+      ObjectSetInteger(0, en, OBJPROP_XDISTANCE, 305);
+      ObjectSetInteger(0, en, OBJPROP_YDISTANCE, y_base + 5 + (6 + j) * row_h);
+      ObjectSetInteger(0, en, OBJPROP_COLOR, clrLightSkyBlue);
+      ObjectSetInteger(0, en, OBJPROP_FONTSIZE, 8);
+      ObjectSetString(0, en, OBJPROP_TEXT, info[j]);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Partial Take-Profit & TP3 Management                             |
+//+------------------------------------------------------------------+
+void ManageOpenPositions(int open_count)
+{
+   if(open_count == 0)
+   {
+      g_tp1_hit = false;
+      g_tp2_hit = false;
+      g_active_dir = 0;
+      g_has_signal_fvg = false;
+      return;
+   }
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double minv = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+
+      long   ptype  = PositionGetInteger(POSITION_TYPE);
+      double vol    = PositionGetDouble(POSITION_VOLUME);
+      double cur_sl = PositionGetDouble(POSITION_SL);
+      double cur_tp = PositionGetDouble(POSITION_TP);
+
+      if(ptype == POSITION_TYPE_BUY)
+      {
+         if(!g_tp1_hit && g_active_tp1 > 0.0 && bid >= g_active_tp1)
+         {
+            g_tp1_hit = true;
+            double close_vol = NormalizeLot(InpLotSize * (InpTP1_ClosePct / 100.0));
+            if(close_vol >= minv && (vol - close_vol) >= minv)
+               g_trade.PositionClosePartial(ticket, close_vol);
+
+            if(InpMoveSLToBE)
+            {
+               double be_sl = NormalizeDouble(g_active_entry + InpBEBufferPts * _Point, _Digits);
+               if(be_sl > cur_sl && be_sl < bid)
+                  g_trade.PositionModify(ticket, be_sl, cur_tp);
+            }
+         }
+
+         if(!g_tp2_hit && g_active_tp2 > 0.0 && bid >= g_active_tp2)
+         {
+            g_tp2_hit = true;
+            double close_vol = NormalizeLot(InpLotSize * (InpTP2_ClosePct / 100.0));
+            if(close_vol >= minv && (vol - close_vol) >= minv)
+               g_trade.PositionClosePartial(ticket, close_vol);
+         }
+
+         if(g_active_tp3 > 0.0 && bid >= g_active_tp3)
+            g_trade.PositionClose(ticket);
+      }
+      else if(ptype == POSITION_TYPE_SELL)
+      {
+         if(!g_tp1_hit && g_active_tp1 > 0.0 && ask <= g_active_tp1)
+         {
+            g_tp1_hit = true;
+            double close_vol = NormalizeLot(InpLotSize * (InpTP1_ClosePct / 100.0));
+            if(close_vol >= minv && (vol - close_vol) >= minv)
+               g_trade.PositionClosePartial(ticket, close_vol);
+
+            if(InpMoveSLToBE)
+            {
+               double be_sl = NormalizeDouble(g_active_entry - InpBEBufferPts * _Point, _Digits);
+               if((cur_sl == 0.0 || be_sl < cur_sl) && be_sl > ask)
+                  g_trade.PositionModify(ticket, be_sl, cur_tp);
+            }
+         }
+
+         if(!g_tp2_hit && g_active_tp2 > 0.0 && ask <= g_active_tp2)
+         {
+            g_tp2_hit = true;
+            double close_vol = NormalizeLot(InpLotSize * (InpTP2_ClosePct / 100.0));
+            if(close_vol >= minv && (vol - close_vol) >= minv)
+               g_trade.PositionClosePartial(ticket, close_vol);
+         }
+
+         if(g_active_tp3 > 0.0 && ask <= g_active_tp3)
+            g_trade.PositionClose(ticket);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute Buy or Sell Order                                        |
+//+------------------------------------------------------------------+
+bool OpenTrade(int dir, double sl_price, double tp1_price, double tp2_price, double tp3_price)
+{
+   double lot = NormalizeLot(InpLotSize);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   double sl_norm  = NormalizeDouble(sl_price, _Digits);
+   double tp3_norm = NormalizeDouble(tp3_price, _Digits);
+
+   bool ok = false;
+   if(dir == 1)
+   {
+      if(sl_norm >= ask) return false;
+      ok = g_trade.Buy(lot, _Symbol, ask, sl_norm, tp3_norm, "PO3+CRT+FVG Long");
+      if(ok) g_active_entry = ask;
+   }
+   else if(dir == -1)
+   {
+      if(sl_norm <= bid) return false;
+      ok = g_trade.Sell(lot, _Symbol, bid, sl_norm, tp3_norm, "PO3+CRT+FVG Short");
+      if(ok) g_active_entry = bid;
+   }
+
+   if(ok)
+   {
+      g_active_dir = dir;
+      g_active_sl  = sl_norm;
+      g_active_tp1 = NormalizeDouble(tp1_price, _Digits);
+      g_active_tp2 = NormalizeDouble(tp2_price, _Digits);
+      g_active_tp3 = tp3_norm;
+      g_tp1_hit    = false;
+      g_tp2_hit    = false;
+   }
+   return ok;
+}
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   g_trade.SetExpertMagicNumber(InpMagicNumber);
+   g_trade.SetDeviationInPoints(InpSlippagePts);
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   ObjectsDeleteAll(0, g_prefix);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   int open_count = CountEAPositions();
+   ManageOpenPositions(open_count);
+   open_count = CountEAPositions();
+
+   ENUM_TIMEFRAMES tf_list[5] = {PERIOD_M15, PERIOD_M30, PERIOD_H1, PERIOD_H4, PERIOD_D1};
+   string tf_names[5] = {"M15", "M30", "H1", "H4", "D1"};
+   double prices[5];
+   string closes[5];
+   int    trends[5];
+   string setups[5];
+   double acc_hi[5], acc_lo[5];
+
+   for(int i = 0; i < 5; i++)
+      EvalTimeframe(tf_list[i], prices[i], trends[i], setups[i], closes[i], acc_hi[i], acc_lo[i]);
+
+   string suggest_tf = "Wait (No Setup)";
+   if((setups[4] != "—" || setups[3] != "—") && trends[4] == trends[3] && trends[4] != 0)
+      suggest_tf = "H4/D1 -> M15";
+   else if((setups[2] != "—" || setups[1] != "—") && trends[2] == trends[1] && trends[2] != 0)
+      suggest_tf = "H1/M30 -> M5";
+   else if(setups[4] != "—") suggest_tf = "D1 -> M15";
+   else if(setups[3] != "—") suggest_tf = "H4 -> M15";
+   else if(setups[2] != "—") suggest_tf = "H1 -> M5";
+   else if(setups[1] != "—") suggest_tf = "M30 -> M5";
+   else if(setups[0] != "—") suggest_tf = "M15 -> M5";
+
+   int main_idx = 2;
+   for(int i = 0; i < 5; i++) if(tf_list[i] == InpMainTF) main_idx = i;
+
+   int    main_trend  = trends[main_idx];
+   double main_acc_hi = acc_hi[main_idx];
+   double main_acc_lo = acc_lo[main_idx];
+
+   datetime htf_t[];
+   ArraySetAsSeries(htf_t, true);
+   if(CopyTime(_Symbol, InpMainTF, 0, 1, htf_t) == 1 && htf_t[0] != g_last_htf_time)
+   {
+      g_last_htf_time = htf_t[0];
+      g_bull_manip = false;
+      g_bear_manip = false;
+      g_manip_low  = 0.0;
+      g_manip_high = 0.0;
+   }
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   double c_cur[], t_cur[];
+   ArraySetAsSeries(c_cur, true);
+   ArraySetAsSeries(t_cur, true);
+   if(CopyClose(_Symbol, _Period, 0, 1, c_cur) < 1 || CopyTime(_Symbol, _Period, 0, 1, t_cur) < 1)
+      return;
+
+   double   cur_close = c_cur[0];
+   datetime cur_bar_t = t_cur[0];
+
+   if(main_trend == 1 && main_acc_lo > 0.0 && bid < main_acc_lo && cur_close > main_acc_lo)
+   {
+      g_bull_manip = true;
+      g_manip_low  = (g_manip_low == 0.0) ? bid : MathMin(g_manip_low, bid);
+   }
+   if(main_trend == -1 && main_acc_hi > 0.0 && ask > main_acc_hi && cur_close < main_acc_hi)
+   {
+      g_bear_manip = true;
+      g_manip_high = (g_manip_high == 0.0) ? ask : MathMax(g_manip_high, ask);
+   }
+
+   // Minor TF CRT + Candidate FVG
+   double l_o[], l_h[], l_l[], l_c[];
+   ArraySetAsSeries(l_o, true); ArraySetAsSeries(l_h, true);
+   ArraySetAsSeries(l_l, true); ArraySetAsSeries(l_c, true);
+
+   if(CopyOpen(_Symbol, InpMinorTF, 1, 3, l_o) == 3 &&
+      CopyHigh(_Symbol, InpMinorTF, 1, 3, l_h) == 3 &&
+      CopyLow(_Symbol, InpMinorTF, 1, 3, l_l) == 3 &&
+      CopyClose(_Symbol, InpMinorTF, 1, 3, l_c) == 3)
+   {
+      bool crt_bull = (l_l[0] < l_l[1]) && (l_c[0] > l_l[1]) && (l_c[0] > l_o[0]);
+      bool crt_bear = (l_h[0] > l_h[1]) && (l_c[0] < l_h[1]) && (l_c[0] < l_o[0]);
+
+      double min_gap = InpFVGMinPts * _Point;
+      bool bull_fvg = ((l_l[0] - l_h[2]) >= min_gap) && (l_c[1] > l_o[1]);
+      bool bear_fvg = ((l_l[2] - l_h[0]) >= min_gap) && (l_c[1] < l_o[1]);
+
+      if(main_trend == 1 && g_bull_manip && crt_bull && bull_fvg)
+      {
+         g_waiting_bull_fvg = true;
+         g_cand_bull_top    = l_l[0];
+         g_cand_bull_bot    = l_h[2];
+      }
+      if(main_trend == -1 && g_bear_manip && crt_bear && bear_fvg)
+      {
+         g_waiting_bear_fvg = true;
+         g_cand_bear_top    = l_l[2];
+         g_cand_bear_bot    = l_h[0];
+      }
+   }
+
+   if(g_cand_bull_bot > 0.0 && cur_close < g_cand_bull_bot) g_waiting_bull_fvg = false;
+   if(g_cand_bear_top > 0.0 && cur_close > g_cand_bear_top) g_waiting_bear_fvg = false;
+
+   bool fvg_long_ok  = g_waiting_bull_fvg && (ask <= g_cand_bull_top) && (cur_close >= g_cand_bull_bot);
+   bool fvg_short_ok = g_waiting_bear_fvg && (bid >= g_cand_bear_bot) && (cur_close <= g_cand_bear_top);
+
+   int max_trades = MathMax(1, InpMaxConcurrentTrades);
+   bool can_open_more = (open_count < max_trades) && (cur_bar_t != g_last_signal_bar);
+
+   if(can_open_more && main_trend == 1 && g_bull_manip && fvg_long_ok)
+   {
+      double sl_base = (g_manip_low > 0.0) ? MathMin(g_manip_low, bid) : bid;
+      double sl_p    = sl_base - InpSLBuffer;
+      double risk    = MathMax(MathAbs(ask - sl_p), _Point * 10);
+      double tp1_p   = ask + risk * InpTP1_R;
+      double tp2_p   = ask + risk * InpTP2_R;
+      double tp3_p   = ask + risk * InpTP3_R;
+
+      if(OpenTrade(1, sl_p, tp1_p, tp2_p, tp3_p))
+      {
+         g_last_signal_bar  = cur_bar_t;
+         g_waiting_bull_fvg = false;
+         g_has_signal_fvg   = true;
+         g_signal_fvg_dir   = 1;
+         g_signal_fvg_top   = g_cand_bull_top;
+         g_signal_fvg_bot   = g_cand_bull_bot;
+      }
+   }
+   else if(can_open_more && main_trend == -1 && g_bear_manip && fvg_short_ok)
+   {
+      double sl_base = (g_manip_high > 0.0) ? MathMax(g_manip_high, ask) : ask;
+      double sl_p    = sl_base + InpSLBuffer;
+      double risk    = MathMax(MathAbs(sl_p - bid), _Point * 10);
+      double tp1_p   = bid - risk * InpTP1_R;
+      double tp2_p   = bid - risk * InpTP2_R;
+      double tp3_p   = bid - risk * InpTP3_R;
+
+      if(OpenTrade(-1, sl_p, tp1_p, tp2_p, tp3_p))
+      {
+         g_last_signal_bar  = cur_bar_t;
+         g_waiting_bear_fvg = false;
+         g_has_signal_fvg   = true;
+         g_signal_fvg_dir   = -1;
+         g_signal_fvg_top   = g_cand_bear_top;
+         g_signal_fvg_bot   = g_cand_bear_bot;
+      }
+   }
+
+   DrawSignalFVGBOX();
+   DrawCleanHUD(tf_names, prices, closes, trends, setups, suggest_tf, CountEAPositions());
+}
+//+------------------------------------------------------------------+
+
