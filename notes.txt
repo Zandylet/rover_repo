@@ -1,0 +1,15 @@
+Analyze and tell me the pattern you see 
+
+I have added the volume profile on the swing ranges
+
+bearish market 
+- from swing High to Swing low
+
+bullish market
+- from swing low to swing high
+
+analyze and give me what you see, I would like to create a pine script that will give me the best direction based on the swing levels and the volume profile respective the previous swing level and the current one 
+
+check if there are any patterns and create an HUD that will give a reason behind the suggestion 
+
+generate a pinescript
