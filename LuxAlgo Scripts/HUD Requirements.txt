@@ -1,0 +1,33 @@
+Upper Swing Color = Black
+Lower Swing Color = Black
+
+
+Bullish OB Color = lime Green
+Bearish OB Color = light Red
+
+Bullish FVG Color = light Blue
+Bearish FVG Color = light Purple
+
+
+-------------
+
+
+put the dashboard on the bottom left
+and remove a shade behind the words, but still make the words visible to see ( I am using a a white chart background)
+
+
+---------
+
+HUD:
+
+
+
+Weekly - Trend (Bearish/Bullish) | Swept High or Low | weekly bias | and show bias direction  | confirmed shift | aligned with Monthly
+Daily - Trend (Bearish/Bullish) | close above or below previous day | and show bias direction  | confirmed shift | aligned with W1
+
+H4 - Trend (Bearish/Bullish) | Accumulating, manipulating or distributing | confirmed shift | aligned with D1
+H1 - Trend (Bearish/Bullish) | Accumulating, manipulating or distributing
+M30 - Trend (Bearish/Bullish) | Accumulating, manipulating or distributing
+M15 - Trend (Bearish/Bullish) | confirmed shift | aligned with H4
+M5 - Trend (Bearish/Bullish) | confirmed shift | aligned with H1 | Aligned with M30
+M1 - Trend (Bearish/Bullish) | confirmed shift | aligned with M15 | Aligned with M5
