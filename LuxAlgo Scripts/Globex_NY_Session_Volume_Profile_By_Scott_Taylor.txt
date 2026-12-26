@@ -1,0 +1,367 @@
+//@version=6
+// Adapted from the supplied Session Volume Profile [CantoLab] source.
+indicator('Globex + NY Session Volume Profile', 'G+NY SVP', overlay = true, max_bars_back = 500, max_polylines_count = 100, max_lines_count = 300, max_labels_count = 300, max_boxes_count = 300)
+
+//#region Inputs & Constants
+
+const string RANGE_GROUP = 'TIME RANGE'
+const string APPEARANCE_GROUP = 'APPEARANCE'
+const string COLOR_GROUP = 'COLOR'
+const string KEY_PRICES_GROUP = 'POC & Value Area'
+
+string PROFILE_MODE = input.string("Globex + NY", "Profile Mode", options = ["Globex + NY", "Timeframe"], group = RANGE_GROUP)
+string SESSION_TIMEZONE = input.string("America/New_York", "Session Time Zone", options = ["America/New_York", "Europe/London", "UTC", "America/Chicago"], group = RANGE_GROUP)
+bool SHOW_GLOBEX = input.bool(true, "Show Globex Profile", group = RANGE_GROUP)
+string GLOBEX_SESSION = input.session("1800-0930", "Globex Hours", group = RANGE_GROUP)
+bool SHOW_NY = input.bool(true, "Show NY Profile", group = RANGE_GROUP)
+string NY_SESSION = input.session("0930-1600", "NY Hours", group = RANGE_GROUP)
+bool EXTEND_GLOBEX_LEVELS = input.bool(true, "Extend Globex Levels Through NY", group = RANGE_GROUP)
+
+string PROFILE_TIMEFRAME = input.timeframe("D", "Profile Timeframe", group = RANGE_GROUP, tooltip = 'Select timeframe for volume profile periods (D=Daily, W=Weekly, M=Monthly, etc.)')
+
+bool SHOW_PROFILE = input.bool(true, 'Show Volume Profile Rows', group = KEY_PRICES_GROUP)
+bool SHOW_SESSION_LABELS = input.bool(true, 'Show Session Labels', group = KEY_PRICES_GROUP)
+bool SHOW_VAH_VAL = input.bool(true, 'Display VAH/VAL', group = KEY_PRICES_GROUP)
+bool SHOW_POC = input.bool(true, 'Display POC', group = KEY_PRICES_GROUP)
+bool SHOW_POC_BOX = input.bool(true, 'Show POC Node Box', group = KEY_PRICES_GROUP)
+bool EXTEND_POC_UNTIL_TOUCHED = input.bool(false, 'Extend POC Line and Box Until Mitigated', group = KEY_PRICES_GROUP, tooltip = 'Extend the visible POC line and box until price touches the node on a later calendar day, using the selected session time zone. If the profile closes inside the node, price must first close outside it.')
+int POC_NODE_THRESHOLD = input.int(65, 'POC Node Minimum Volume (%)', minval = 1, maxval = 100, group = KEY_PRICES_GROUP, tooltip = 'Include adjacent rows with at least this percentage of the POC row volume. Lower values can widen the box.')
+color POC_BOX_COLOR = input.color(color.yellow, 'POC Node Box Color', group = COLOR_GROUP)
+int POC_BOX_TRANSPARENCY = input.int(75, 'POC Node Box Transparency', minval = 0, maxval = 100, group = COLOR_GROUP)
+bool SHOW_BACKGROUND = input.bool(true, 'Value Area Background', group = KEY_PRICES_GROUP)
+
+int NUM_ROWS = input.int(24, 'Profile Number of Rows', minval = 10, maxval = 500, group = APPEARANCE_GROUP)
+int MAX_WIDTH = input.int(80, 'Profile Width %', maxval = 500, minval = 10, step = 10, group = APPEARANCE_GROUP)
+int HEIGHT_PERCENTAGE_PER_ROW = input.int(68, 'Height % per Row', minval = 1, maxval = 100, group = APPEARANCE_GROUP)
+int VALUE_AREA_THRESHOLD = input.int(70, 'Value Area (%)', minval = 1, maxval = 100, group = APPEARANCE_GROUP)
+
+color GLOBEX_PROFILE_COLOR = input.color(#5d606b77, 'Globex Volume Profile', group = COLOR_GROUP)
+color GLOBEX_VALUE_AREA_COLOR = input.color(#787b8677, 'Globex Value Area Highlight', group = COLOR_GROUP)
+color NY_PROFILE_COLOR = input.color(#486c9f77, 'New York Volume Profile', group = COLOR_GROUP)
+color NY_VALUE_AREA_COLOR = input.color(#7196cf77, 'New York Value Area Highlight', group = COLOR_GROUP)
+color PROFILE_COLOR = input.color(#5d606b77, 'Timeframe Volume Profile', group = COLOR_GROUP)
+color VALUE_AREA_COLOR = input.color(#787b8677, 'Timeframe Value Area Highlight', group = COLOR_GROUP)
+color POC_COLOR = input.color(color.yellow, 'POC (Point of Control)', group = COLOR_GROUP)
+color VAH_COLOR = input.color(color.blue, 'VAH (Value Area High)', group = COLOR_GROUP)
+color VAL_COLOR = input.color(color.blue, 'VAL (Value Area Low)', group = COLOR_GROUP)
+color BACKGROUND_COLOR = input.color(color.new(color.blue, 90), 'Value Area Background', group = COLOR_GROUP)
+
+//#endregion
+
+//#region Utils
+
+maxIndex(float[] a) =>
+    if a.size() == 0
+        na
+    else
+        float max = a.first()
+        int maxIndex = 0
+        for [i, v] in a
+            if v > max
+                max := v
+                maxIndex := i
+        maxIndex
+
+//#endregion
+
+//#region Candle
+
+type PriceBar
+    float highPrice
+    float lowPrice
+    float volumeData = 1
+
+//#endregion
+
+//#region VP
+
+int candleDate = year(time, SESSION_TIMEZONE) * 10000 + month(time, SESSION_TIMEZONE) * 100 + dayofmonth(time, SESSION_TIMEZONE)
+
+type PocRetest
+    box zone
+    line centerLine
+    float top
+    float bottom
+    int profileDate
+    bool ready
+
+var array<PocRetest> pendingPocRetests = array.new<PocRetest>()
+
+type VolumeProfileEngine
+    PriceBar[] historicalBars
+    float minProfilePrice
+    float maxProfilePrice
+    float priceStepSize
+    polyline profileHistogram
+    polyline valueAreaHistogram
+    line pocLevelLine
+    box pocZoneBox
+    float pocNodeTop
+    float pocNodeBottom
+    line vahLevelLine
+    line valLevelLine
+    label pocLevelLabel
+    label vahLevelLabel
+    label valLevelLabel
+    int startBar
+    int endBar
+    int sessionKey
+    float lastClose
+    int lastCandleDate
+    bool finalized = false
+    string sessionName = ''
+    color profileColor
+    color valueAreaColor
+    label sessionLabel
+
+method initialize(VolumeProfileEngine this) =>
+    this.historicalBars := array.new<PriceBar>()
+    this
+
+method calculatePriceBucket(VolumeProfileEngine this, float price) =>
+    math.min(math.floor((price - this.minProfilePrice) / this.priceStepSize), NUM_ROWS - 1)
+
+method getBucketCenterPrice(VolumeProfileEngine this, int bucketIndex) =>
+    (bucketIndex + 0.5) * this.priceStepSize + this.minProfilePrice
+
+method storePriceBar(VolumeProfileEngine this, PriceBar barData) =>
+    this.historicalBars.push(barData)
+    this.minProfilePrice := na(this.minProfilePrice) ? barData.lowPrice : math.min(this.minProfilePrice, barData.lowPrice)
+    this.maxProfilePrice := na(this.maxProfilePrice) ? barData.highPrice : math.max(this.maxProfilePrice, barData.highPrice)
+    this.priceStepSize := math.max((this.maxProfilePrice - this.minProfilePrice) / NUM_ROWS, syminfo.mintick / NUM_ROWS)
+
+method createHistogramPolyline(VolumeProfileEngine this, int[] barPositions, int profileStartBar, int profileEndBar, float stepSize, float barHeight, color histogramColor) =>
+    polylinePoints = array.new<chart.point>()
+    heightGap = (stepSize - barHeight) / 2
+    for [index, barPosition] in barPositions
+        if barPosition > profileStartBar
+            bottomPrice = index * stepSize + heightGap + this.minProfilePrice
+            topPrice = bottomPrice + barHeight
+            polylinePoints.push(chart.point.from_index(index = profileStartBar, price = bottomPrice))
+            polylinePoints.push(chart.point.from_index(index = barPosition, price = bottomPrice))
+            polylinePoints.push(chart.point.from_index(index = barPosition, price = topPrice))
+            polylinePoints.push(chart.point.from_index(index = profileStartBar, price = topPrice))
+    polylinePoints.size() > 0 ? polyline.new(polylinePoints, closed = true, line_color = histogramColor, fill_color = histogramColor) : na
+
+method processAndRender(VolumeProfileEngine this, int profileStartBar, int profileEndBar) =>
+    if this.historicalBars.size() > 0 and profileEndBar >= profileStartBar
+        volumeDistribution = array.new_float(NUM_ROWS, 0)
+        for priceBar in this.historicalBars
+            startBucket = this.calculatePriceBucket(priceBar.lowPrice)
+            endBucket = this.calculatePriceBucket(priceBar.highPrice)
+            bucketsSpanned = endBucket - startBucket + 1
+            volumePerBucket = priceBar.volumeData / bucketsSpanned
+            for bucketIndex = startBucket to endBucket
+                volumeDistribution.set(bucketIndex, volumeDistribution.get(bucketIndex) + volumePerBucket)
+
+        maxVolumeInProfile = volumeDistribution.max()
+        if maxVolumeInProfile > 0
+            profileBarLength = math.max(1, profileEndBar - profileStartBar)
+            maxHistogramWidth = math.min(math.max(1, math.round(profileBarLength * MAX_WIDTH / 100.0)), bar_index + 500 - profileStartBar)
+
+            histogramPositions = array.new_int()
+            valueAreaPositions = array.new_int()
+
+            pocBucketIndex = maxIndex(volumeDistribution)
+            totalProfileVolume = volumeDistribution.sum()
+            valueAreaThreshold = totalProfileVolume * VALUE_AREA_THRESHOLD / 100
+            currentValueAreaVolume = volumeDistribution.get(pocBucketIndex)
+            valueAreaHighBucket = pocBucketIndex
+            valueAreaLowBucket = pocBucketIndex
+
+            while currentValueAreaVolume < valueAreaThreshold
+                canExpandUp = valueAreaHighBucket < NUM_ROWS - 1
+                canExpandDown = valueAreaLowBucket > 0
+
+                if not canExpandUp and not canExpandDown
+                    break
+
+                volumeAbove = canExpandUp ? volumeDistribution.get(valueAreaHighBucket + 1) : 0
+                volumeBelow = canExpandDown ? volumeDistribution.get(valueAreaLowBucket - 1) : 0
+
+                if volumeAbove >= volumeBelow and canExpandUp
+                    currentValueAreaVolume += volumeAbove
+                    valueAreaHighBucket += 1
+                else if canExpandDown
+                    currentValueAreaVolume += volumeBelow
+                    valueAreaLowBucket -= 1
+                else
+                    break
+
+            for [bucketIndex, volumeAmount] in volumeDistribution
+                barWidth = math.round(volumeAmount / maxVolumeInProfile * maxHistogramWidth)
+                barEndPosition = profileStartBar + barWidth
+                histogramPositions.push(barEndPosition)
+
+                isInValueArea = bucketIndex >= valueAreaLowBucket and bucketIndex <= valueAreaHighBucket
+                valueAreaPositions.push(isInValueArea ? barEndPosition : profileStartBar)
+
+            rowHeight = HEIGHT_PERCENTAGE_PER_ROW / 100.0 * this.priceStepSize
+
+            if SHOW_PROFILE
+                if not na(this.profileHistogram)
+                    this.profileHistogram.delete()
+                this.profileHistogram := this.createHistogramPolyline(histogramPositions, profileStartBar, profileEndBar, this.priceStepSize, rowHeight, this.profileColor)
+
+                if not na(this.valueAreaHistogram)
+                    this.valueAreaHistogram.delete()
+                this.valueAreaHistogram := this.createHistogramPolyline(valueAreaPositions, profileStartBar, profileEndBar, this.priceStepSize, rowHeight, this.valueAreaColor)
+
+            if SHOW_SESSION_LABELS and this.sessionName != ''
+                if not na(this.sessionLabel)
+                    this.sessionLabel.delete()
+                this.sessionLabel := label.new(x = profileStartBar, y = this.maxProfilePrice, text = this.sessionName, style = label.style_label_down, color = color.new(this.profileColor, 0), textcolor = color.white, size = size.small)
+
+            if SHOW_POC_BOX or (SHOW_POC and EXTEND_POC_UNTIL_TOUCHED)
+                int nodeLow = pocBucketIndex
+                int nodeHigh = pocBucketIndex
+                float nodeMinVolume = maxVolumeInProfile * POC_NODE_THRESHOLD / 100.0
+
+                while nodeLow > 0
+                    if volumeDistribution.get(nodeLow - 1) < nodeMinVolume
+                        break
+                    nodeLow -= 1
+
+                while nodeHigh < NUM_ROWS - 1
+                    if volumeDistribution.get(nodeHigh + 1) < nodeMinVolume
+                        break
+                    nodeHigh += 1
+
+                this.pocNodeBottom := this.minProfilePrice + nodeLow * this.priceStepSize
+                this.pocNodeTop := this.minProfilePrice + (nodeHigh + 1) * this.priceStepSize
+
+            if SHOW_POC_BOX
+                if not na(this.pocZoneBox)
+                    this.pocZoneBox.delete()
+                this.pocZoneBox := box.new(left = profileStartBar, top = this.pocNodeTop, right = math.max(profileStartBar + 1, profileEndBar), bottom = this.pocNodeBottom, border_color = na, bgcolor = color.new(POC_BOX_COLOR, POC_BOX_TRANSPARENCY))
+
+            if SHOW_POC
+                if not na(this.pocLevelLine)
+                    this.pocLevelLine.delete()
+                if not na(this.pocLevelLabel)
+                    this.pocLevelLabel.delete()
+                pocPrice = this.getBucketCenterPrice(pocBucketIndex)
+                this.pocLevelLine := line.new(x1 = profileStartBar, y1 = pocPrice, x2 = profileEndBar, y2 = pocPrice, color = POC_COLOR, width = 2)
+                this.pocLevelLabel := label.new(x = profileStartBar, y = pocPrice, text = "POC", xloc = xloc.bar_index, yloc = yloc.price, color = color.new(color.white, 100), textcolor = POC_COLOR, style = label.style_label_right, size = size.small)
+
+            if SHOW_VAH_VAL
+                if not na(this.vahLevelLine)
+                    this.vahLevelLine.delete()
+                if not na(this.valLevelLine)
+                    this.valLevelLine.delete()
+                if not na(this.vahLevelLabel)
+                    this.vahLevelLabel.delete()
+                if not na(this.valLevelLabel)
+                    this.valLevelLabel.delete()
+
+                valueAreaHighPrice = this.getBucketCenterPrice(valueAreaHighBucket)
+                valueAreaLowPrice = this.getBucketCenterPrice(valueAreaLowBucket)
+
+                this.vahLevelLine := line.new(x1 = profileStartBar, y1 = valueAreaHighPrice, x2 = profileEndBar, y2 = valueAreaHighPrice, color = VAH_COLOR, width = 1)
+                this.valLevelLine := line.new(x1 = profileStartBar, y1 = valueAreaLowPrice, x2 = profileEndBar, y2 = valueAreaLowPrice, color = VAL_COLOR, width = 1)
+
+                this.vahLevelLabel := label.new(x = profileStartBar, y = valueAreaHighPrice, text = "VAH", xloc = xloc.bar_index, yloc = yloc.price, color = color.new(color.white, 100), textcolor = VAH_COLOR, style = label.style_label_right, size = size.small)
+                this.valLevelLabel := label.new(x = profileStartBar, y = valueAreaLowPrice, text = "VAL", xloc = xloc.bar_index, yloc = yloc.price, color = color.new(color.white, 100), textcolor = VAL_COLOR, style = label.style_label_right, size = size.small)
+
+                if SHOW_BACKGROUND
+                    linefill.new(this.vahLevelLine, this.valLevelLine, BACKGROUND_COLOR)
+
+//#endregion
+
+//#region Main Logic
+
+method extendLevels(VolumeProfileEngine this, int rightBar) =>
+    if not EXTEND_POC_UNTIL_TOUCHED and not na(this.pocZoneBox)
+        this.pocZoneBox.set_right(rightBar)
+    if not EXTEND_POC_UNTIL_TOUCHED and not na(this.pocLevelLine)
+        this.pocLevelLine.set_x2(rightBar)
+    if not na(this.vahLevelLine)
+        this.vahLevelLine.set_x2(rightBar)
+    if not na(this.valLevelLine)
+        this.valLevelLine.set_x2(rightBar)
+
+method render(VolumeProfileEngine this) =>
+    if not na(this.startBar) and bar_index - this.startBar <= 9999
+        this.processAndRender(this.startBar, this.endBar)
+
+// Identify the local date on which the session opened. The early-morning
+// half of a cross-midnight session keeps the previous evening's key.
+sessionStartKey(string hours) =>
+    int startHour = int(str.tonumber(str.substring(hours, 0, 2)))
+    int startMinute = int(str.tonumber(str.substring(hours, 2, 4)))
+    int localMinutes = hour(time, SESSION_TIMEZONE) * 60 + minute(time, SESSION_TIMEZONE)
+    int localDay = dayofmonth(time, SESSION_TIMEZONE)
+    int startDay = localMinutes < startHour * 60 + startMinute ? localDay - 1 : localDay
+    timestamp(SESSION_TIMEZONE, year(time, SESSION_TIMEZONE), month(time, SESSION_TIMEZONE), startDay, startHour, startMinute)
+
+method update(VolumeProfileEngine this, bool active, int key, PriceBar candle, string sessionName, color profileColor, color valueAreaColor) =>
+    VolumeProfileEngine current = this
+    bool hadSession = not na(current.sessionKey)
+    bool startsSession = active and (not hadSession or current.sessionKey != key)
+    bool endsSession = hadSession and not current.finalized and (startsSession or not active)
+
+    if endsSession
+        current.render()
+        current.finalized := true
+        if EXTEND_POC_UNTIL_TOUCHED and (not na(current.pocZoneBox) or not na(current.pocLevelLine))
+            bool ready = current.lastClose > current.pocNodeTop or current.lastClose < current.pocNodeBottom
+            if not na(current.pocZoneBox)
+                current.pocZoneBox.set_extend(extend.right)
+            if not na(current.pocLevelLine)
+                current.pocLevelLine.set_extend(extend.right)
+            pendingPocRetests.push(PocRetest.new(current.pocZoneBox, current.pocLevelLine, current.pocNodeTop, current.pocNodeBottom, current.lastCandleDate, ready))
+
+    if startsSession
+        current := VolumeProfileEngine.new().initialize()
+        current.startBar := bar_index
+        current.sessionKey := key
+        current.sessionName := sessionName
+        current.profileColor := profileColor
+        current.valueAreaColor := valueAreaColor
+
+    if active
+        current.storePriceBar(candle)
+        current.endBar := bar_index
+        current.lastClose := close
+        current.lastCandleDate := candleDate
+        if barstate.islast
+            current.render()
+    current
+
+var VolumeProfileEngine globex = VolumeProfileEngine.new().initialize()
+var VolumeProfileEngine ny = VolumeProfileEngine.new().initialize()
+var VolumeProfileEngine period = VolumeProfileEngine.new().initialize()
+PriceBar candle = PriceBar.new(high, low, nz(volume, 0))
+
+if PROFILE_MODE == "Globex + NY"
+    if not timeframe.isintraday
+        runtime.error("Use an intraday chart for session profiles.")
+    bool inGlobex = SHOW_GLOBEX and not na(time(timeframe.period, GLOBEX_SESSION, SESSION_TIMEZONE))
+    bool inNy = not na(time(timeframe.period, NY_SESSION, SESSION_TIMEZONE))
+    globex := globex.update(inGlobex, inGlobex ? sessionStartKey(GLOBEX_SESSION) : na, candle, 'Globex', GLOBEX_PROFILE_COLOR, GLOBEX_VALUE_AREA_COLOR)
+    ny := ny.update(SHOW_NY and inNy, inNy ? sessionStartKey(NY_SESSION) : na, candle, 'New York', NY_PROFILE_COLOR, NY_VALUE_AREA_COLOR)
+    if EXTEND_GLOBEX_LEVELS and inNy and not inGlobex and not na(globex.endBar)
+        globex.extendLevels(bar_index)
+else
+    period := period.update(true, time(PROFILE_TIMEFRAME), candle, '', PROFILE_COLOR, VALUE_AREA_COLOR)
+
+// Only a candle on a later calendar day can mitigate a completed profile.
+if EXTEND_POC_UNTIL_TOUCHED and pendingPocRetests.size() > 0
+    for index = pendingPocRetests.size() - 1 to 0
+        PocRetest pending = pendingPocRetests.get(index)
+        bool hasBox = not na(pending.zone) and box.all.includes(pending.zone)
+        bool hasLine = not na(pending.centerLine) and line.all.includes(pending.centerLine)
+        if not hasBox and not hasLine
+            pendingPocRetests.remove(index)
+        else if candleDate > pending.profileDate and pending.ready and high >= pending.bottom and low <= pending.top
+            if hasBox
+                pending.zone.set_right(bar_index)
+                pending.zone.set_extend(extend.none)
+            if hasLine
+                pending.centerLine.set_x2(bar_index)
+                pending.centerLine.set_extend(extend.none)
+            pendingPocRetests.remove(index)
+        else if barstate.isconfirmed and (close > pending.top or close < pending.bottom)
+            pending.ready := true
+
+//#endregion
